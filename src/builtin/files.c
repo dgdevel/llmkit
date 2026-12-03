@@ -18,6 +18,22 @@ static int cmp_names(const void *a, const void *b) {
    way in). the headstart listing runs uncapped */
 #define BM_LIST_CAP 30
 
+/* per-file match line cap in content search mode */
+#define BM_MATCH_CAP 10
+
+/* how many bytes of a match line to keep; cut on a UTF-8 char
+   boundary so no multibyte sequence is split */
+#define BM_LINE_CUT 80
+
+static size_t utf8_cut(const unsigned char *s, size_t len) {
+    size_t keep = len < BM_LINE_CUT ? len : BM_LINE_CUT;
+    if (keep < len) {
+        /* back up to a char boundary (skip continuation bytes 10xxxxxx) */
+        while (keep > 0 && (s[keep] & 0xC0) == 0x80) keep--;
+    }
+    return keep;
+}
+
 /* ---- listing walk ---- */
 
 typedef struct walk_ctx {
@@ -75,11 +91,13 @@ static void emit_entry(walk_ctx_t *w, const char *path,
             buf_free(&b);
             return;
         }
-        /* count lines + test each */
-        unsigned long long lno = 0, nlines = 0;
-        buf_t nums;
-        buf_init(&nums);
-        bool any = false;
+        /* pass 1: count lines, collect up to BM_MATCH_CAP matches */
+        unsigned long long lno = 0, nlines = 0, total = 0;
+        struct {
+            unsigned long long lno;
+            size_t off, len;
+        } hits[BM_MATCH_CAP];
+        size_t nhits = 0;
         size_t start = 0;
         for (size_t i = 0; i < b.len; i++) {
             if (b.data[i] == '\n') {
@@ -87,9 +105,13 @@ static void emit_entry(walk_ctx_t *w, const char *path,
                 if (len && b.data[start + len - 1] == '\r') len--;
                 lno++;
                 if (bm_rx_match(&w->rx, b.data + start, len)) {
-                    if (any) buf_append_str(&nums, ", ");
-                    buf_appendf(&nums, "%llu", lno);
-                    any = true;
+                    total++;
+                    if (nhits < BM_MATCH_CAP) {
+                        hits[nhits].lno = lno;
+                        hits[nhits].off = start;
+                        hits[nhits].len = len;
+                        nhits++;
+                    }
                 }
                 nlines++;
                 start = i + 1;
@@ -100,17 +122,29 @@ static void emit_entry(walk_ctx_t *w, const char *path,
             if (len && b.data[start + len - 1] == '\r') len--;
             lno++;
             if (bm_rx_match(&w->rx, b.data + start, len)) {
-                if (any) buf_append_str(&nums, ", ");
-                buf_appendf(&nums, "%llu", lno);
-                any = true;
+                total++;
+                if (nhits < BM_MATCH_CAP) {
+                    hits[nhits].lno = lno;
+                    hits[nhits].off = start;
+                    hits[nhits].len = len;
+                    nhits++;
+                }
             }
             nlines++;
         }
-        if (any && line_budget(w)) {
+        if (total && line_budget(w)) {
             entry_line(w->out, path, st, nlines, true);
-            buf_appendf(w->out, "Matching lines: %s\n", nums.data ? nums.data : "");
+            for (size_t h = 0; h < nhits; h++) {
+                const unsigned char *ln = (const unsigned char *)b.data + hits[h].off;
+                size_t keep = utf8_cut(ln, hits[h].len);
+                buf_appendf(w->out, "%llu: ", hits[h].lno);
+                buf_append(w->out, b.data + hits[h].off, keep);
+                if (keep < hits[h].len) buf_append_str(w->out, "...");
+                buf_append(w->out, "\n", 1);
+            }
+            if (total > BM_MATCH_CAP)
+                buf_appendf(w->out, "... +%llu more\n", total - BM_MATCH_CAP);
         }
-        buf_free(&nums);
         buf_free(&b);
         return;
     }

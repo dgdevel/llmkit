@@ -3095,9 +3095,48 @@ static void test_builtin(void) {
     t = bc_call("files_search", "{\"path\":\"/tmp/llmkit-test-builtin\","
                                 "\"regex\":\"alpha|x$\"}", &ie);
     check(!ie && t && strstr(t, "notes.txt") &&
-              strstr(t, "Matching lines: 1, 3"),
-          "builtin: files_search reports matching line numbers");
+              strstr(t, "\n1: alpha\n") && strstr(t, "\n3:   x\n"),
+          "builtin: files_search reports matching lines");
     free(t);
+
+    /* per-file match cap: 13 matching lines -> 10 shown + a "+N more" */
+    {
+        char content[64];
+        size_t off = 0;
+        content[0] = 0;
+        for (int i = 1; i <= 13; i++)
+            off += (size_t)snprintf(content + off, sizeof content - off,
+                                    "k%02d\n", i);
+        write_file("/tmp/llmkit-test-builtin/many.txt", content);
+        t = bc_call("files_search", "{\"path\":\"/tmp/llmkit-test-builtin\","
+                                    "\"regex\":\"^k\"}", &ie);
+        check(!ie && t && strstr(t, "\n1: k01\n") && strstr(t, "\n10: k10\n") &&
+                  !strstr(t, "11: k11") &&
+                  strstr(t, "... +3 more\n"),
+              "builtin: files_search caps at 10 matches per file");
+        free(t);
+        /* long line: cut at 80 bytes + "..." */
+        char big[101];
+        memset(big, 'y', 100);
+        big[100] = 0;
+        write_file("/tmp/llmkit-test-builtin/long.txt", big);
+        t = bc_call("files_search", "{\"path\":\"/tmp/llmkit-test-builtin\","
+                                    "\"regex\":\"^y\"}", &ie);
+        bool ok = !ie && t;
+        if (ok) {
+            const char *m = strstr(t, "\n1: ");
+            ok = m && strlen(m + 4) >= 83 &&
+                 strncmp(m + 4, big, 80) == 0 &&
+                 strncmp(m + 84, "...", 3) == 0;
+            /* no raw 100-y run */
+            ok = ok && !strstr(t, big);
+        }
+        check(ok, "builtin: files_search cuts long lines at 80 bytes");
+        free(t);
+        check(system("rm -f /tmp/llmkit-test-builtin/many.txt "
+                     "/tmp/llmkit-test-builtin/long.txt") == 0,
+              "builtin: search fixtures cleaned");
+    }
 
     /* dot-prefixed entries: out of the walk by default, in when asked */
     write_file("/tmp/llmkit-test-builtin/.hidden.txt", "secret\n");

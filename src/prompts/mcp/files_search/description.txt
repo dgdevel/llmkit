@@ -1,1 +1,2 @@
-Search file contents under a path (like grep)
+Search file contents under a path (like grep).
+Return one line per matching file plus one line per matching line.

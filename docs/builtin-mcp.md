@@ -100,18 +100,38 @@ More than 30 lines and the reply stops at the first 30, closing with a count lin
 ${total} Matches, only first 30 displayed, refine filters if needed
 ```
 
-The walk still visits the whole tree - the count is the true total. `files_search` counts one line per matching file (the entry plus its `Matching lines:` line are one unit).
+The walk still visits the whole tree - the count is the true total. `files_search` counts one line per matching file (the entry plus its match lines are one unit).
 
 ### files_search(path, regex, show_hidden_files=false)
 
-Same walk as `files_list` with `recurse_subdirectories` set, but the regex matches line *content*. Every textual file under `path` (16Mb cap per file) whose lines match is listed with the matching line numbers, comma separated. Dot-prefixed (hidden) files are read when `show_hidden_files` is true; hidden directories are never descended into - naming one as `path` searches inside it:
+Same walk as `files_list` with `recurse_subdirectories` set, but the regex matches line *content*. Every textual file under `path` (16Mb cap per file) whose lines match is listed with up to 10 matching lines. Dot-prefixed (hidden) files are read when `show_hidden_files` is true; hidden directories are never descended into - naming one as `path` searches inside it:
 
 ```
-${permissions} ${size} ${path}${, lines}
-Matching lines: ${line numbers}
+${permissions} ${size} ${path}, ${lines} lines
+${line number}: ${line text}
+${line number}: ${line text}
 ```
 
-Line numbers are 1-based. Files without textual matches, directories, and binary files are omitted.
+Line numbers are 1-based. Each match line's text is cut at 80 bytes (on a UTF-8 character boundary, `...` appended when cut). If a file has more than 10 matches, a `... +${N} more` line follows the 10 shown, where N is total matches in that file minus 10. Files without textual matches, directories, and binary files are omitted. Example:
+
+```
+rw- 243b src/main.c, 812 lines
+418:     engine_run(&eng);
+419:     engine_stop(&eng);
+rw- 1.1kb src/engine.c, 2050 lines
+120: static void engine_tick(engine_t *e) {
+121: static void engine_stop(engine_t *e) {
+122: static void engine_fail(engine_t *e, const char *msg) {
+123: static void engine_load(engine_t *e) {
+124: static void engine_save(engine_t *e) {
+125: static void engine_free(engine_t *e) {
+126: static void engine_reap(engine_t *e) {
+127: static void engine_poll(engine_t *e) {
+128: static void engine_open(engine_t *e) {
+129: static void engine_close(engine_t *e) {
+... +4 more
+2 Matches, only first 30 displayed, refine filters if needed
+```
 
 ### file_read(path, lines_offset, lines_length)
 
