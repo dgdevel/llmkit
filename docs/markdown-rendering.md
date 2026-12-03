@@ -15,10 +15,10 @@
 
 ## 1. What opencode does
 
-opencode TUI does **not** own a markdown renderer. All rendering (full TUI *and*
+opencode TUI does not own a markdown renderer. All rendering (full TUI *and*
 `mini`/scrollback mode) goes through `@opentui/core`'s `MarkdownRenderable`
 (Tree-sitter based, styled spans, full layout). `packages/tui/src/plugin/markdown.ts`
-only wires per-language code-block handlers. So: **no code to port - only design.**
+only wires per-language code-block handlers. So there is no code to port, only design.
 
 Portable design ideas extracted (file refs in opencode clone):
 
@@ -47,10 +47,10 @@ Portable design ideas extracted (file refs in opencode clone):
 
 ## 3. Portability verdict
 
-- OpenTUI renderer: **not portable** (Tree-sitter wasm, JS, full scene graph).
-- Correct engine choice: **md4c** (github.com/mity/md4c):
-  - MIT license, vendored as `md4c.c`+`md4c.h` (zero deps, ~4k LOC) - matches
-    existing `src/vendor/linenoise`, `src/vendor/regex` pattern.
+- OpenTUI renderer: not portable (Tree-sitter wasm, JS, full scene graph).
+- Correct engine choice: md4c (github.com/mity/md4c):
+  - MIT license, vendored as `md4c.c`+`md4c.h` (zero deps, ~4k LOC). It matches
+    the existing `src/vendor/linenoise`, `src/vendor/regex` pattern.
   - CommonMark 0.31.2 compliant, OSS-Fuzzed, Blender/Qt/LibreOffice use it.
   - SAX push model (`md_parse` + enter/leave/text callbacks) -> renderer is our
     own ~400-line ANSI writer. No tree, no DOM, fits buf.c.
@@ -76,7 +76,7 @@ Portable design ideas extracted (file refs in opencode clone):
 
 ### Phase 2 - hook points (streaming-safe)
 4. Streaming UX (no repaint possible, not a TUI):
-   - Buffer per-block in sink while `partial==true`; **line-flush** incremental:
+   - Buffer per-block in sink while `partial==true`; line-flush incremental:
      render a completed line through a lightweight line-state machine (fence
      tracking, list, heading) so user sees text as it streams.
    - On `partial==false` close block.

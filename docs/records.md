@@ -196,8 +196,8 @@ complete:
 
 ### image blocks
 
-`user` records may carry images next to (or instead of) text. The block
-shape is anthropic-native; the openai wires translate it (see below).
+`user` records can carry images next to (or instead of) text. The block
+shape is anthropic-native. The openai wires translate it (see below).
 `system` records stay text-only.
 
 base64 source (the decoded image is at most 5 MiB, the per-image limit
@@ -456,6 +456,6 @@ Removes one upstream tool from what `llmkit mcp-proxy` exposes. Valid only in a 
 |---|---|---|---|
 | `tool` | string | yes | upstream tool selector, `server.tool` naming a server of the config's `tools` record. Same resolution rules as `expose` |
 
-Mixing `expose` and `hide` in one config is fatal: expose records form a whitelist, hide records a blacklist, and no selection at all exposes everything. Each upstream tool may be named by at most one `expose`/`hide` record (fatal otherwise). Whitelist mode follows the `expose` record order. Default and blacklist mode follow the `tools` record server order, then each server's own listing order.
+Mixing `expose` and `hide` in one config is fatal: expose records form a whitelist, hide records a blacklist, and no selection at all exposes everything. Each upstream tool can be named by at most one `expose`/`hide` record (fatal otherwise). Whitelist mode follows the `expose` record order. Default and blacklist mode follow the `tools` record server order, then each server's own listing order.
 
 The conversation rules around these records (the loop, steering, replay constraints, the per-protocol wire mapping) are specified in the archived requirements document (`git show docs-archive:docs/requirements.md`). Runnable files that use every record type live in [examples/](../examples/).

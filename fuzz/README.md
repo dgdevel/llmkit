@@ -12,8 +12,8 @@ clang with libFuzzer (`-fsanitize=fuzzer`), and the usual llmkit deps
 with clang (`apt install clang` / `pacman -S clang` / Xcode clang).
 Vendoring is neither needed nor useful - libFuzzer is a compiler-rt
 runtime, not a library you drop into a repo, and the project's own
-parser code is the target, not a fuzz engine. (AFL++ would be the
-tool to vendor/download separately, `afl-clang-fast` replacing `cc`.)
+parser code is the target, not a fuzz engine. (Vendor or download AFL++
+separately if you use it. `afl-clang-fast` replaces `cc`.)
 
 ## Build
 
@@ -43,7 +43,7 @@ Write corpus growth to `fuzz/out/<name>/` (gitignored) and keep
 | `fuzz_html` | `builtin_html_to_markdown` + `builtin_ddg_results` (src/builtin/web.c) | first input byte routes the two entry points |
 | `fuzz_regex` | `builtin_regex_match` (src/builtin/util.c) | input = `pattern \0 text`, halves truncated at 511b |
 | `fuzz_proxy` | `proxy_config_line` (src/proxy.c) | config grammar only; resolve/build is NOT called (it spawns the configured upstream mcp servers - never fuzz a spawner without a sandbox) |
-| `fuzz_mcp` | `builtin_handle` json-rpc dispatch (src/builtin.c) | pure methods only (initialize/ping/tools/list/unknown). **no tools/call**: that runs the file/process/web tools on fuzzer bytes - only in a sandbox |
+| `fuzz_mcp` | `builtin_handle` json-rpc dispatch (src/builtin.c) | pure methods only (initialize/ping/tools/list/unknown). No tools/call: that runs the file/process/web tools on fuzzer bytes, only in a sandbox |
 
 ## Findings so far (from the initial bring-up)
 
@@ -63,7 +63,7 @@ Write corpus growth to `fuzz/out/<name>/` (gitignored) and keep
     into an exponent. Covered by the stack rule.
   - a quantifier on a zero-width anchor (`(\<|\>)(\<|\>)(\<|\>)+` x4 =
     0.85s, x5 = 20s; the `\b` translation spells `(\<|\>)`, native
-    `\b` is just as slow: `(\b)+` x8 = 7s). Semantically a no-op
+    `\b` is as slow: `(\b)+` x8 = 7s). Semantically a no-op
     (`(\b)+` = `\b`), rejected.
   Regressors: `fuzz/seeds/regex/stacked-timeout*.bin`,
   `anchor-quantified-timeout.bin`. The earlier `[\++++` oom is the

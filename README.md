@@ -5,28 +5,28 @@
 ## Getting Started
 
 ### Interactive Chat (REPL)
-The easiest way to use `llmkit` is through the `repl` command. This provides a live chat interface where you can see thinking and tool calls as they happen.
+The `repl` command is the way to use `llmkit`: a live chat interface where you can see thinking and tool calls as they happen.
 
 ```sh
 $ llmkit repl --openai http://localhost:9931/v1
 ```
 
-- **Navigation**: Use `/help` for commands, `/models` to change the model, `/thinking` to pick the reasoning effort, `/helper-model` and `/helper-thinking` to give the helper subagent its own setup, and `/new` to start a fresh conversation.
-- **Images**: `/image <path>` attaches a picture to the next message; `llmkit call --image <path>` / `--image-url <url>` do the same on one-off calls. Start the repl/agent/call with `--vision` and the model gets a `load_image(path)` tool to pull in images itself.
-- **Files**: Start a word with `@` and press Tab to autocomplete file or directory paths.
-- **Controls**: Ctrl-C stops the current turn; Ctrl-D exits.
+- Navigation: Use `/help` for commands, `/models` to change the model, `/thinking` to pick the reasoning effort, `/helper-model` and `/helper-thinking` to give the helper subagent its own setup, and `/new` to start a fresh conversation.
+- Images: `/image <path>` attaches a picture to the next message. `llmkit call --image <path>` / `--image-url <url>` do the same on one-off calls. Start the repl/agent/call with `--vision` and the model gets a `load_image(path)` tool to pull in images itself.
+- Files: Start a word with `@` and press Tab to autocomplete file or directory paths.
+- Controls: Ctrl-C stops the current turn. Ctrl-D exits.
 
 ### AI Agent with Tools
-The `agent` command is a powerful version of the chat that includes built-in MCP tools (web search, file management, process execution, and skills). It also reads instructions from an `AGENTS.md` file in your current directory, plus optional user info from `.agents/USER.md` (current dir first, then the home dir; first found wins).
+The `agent` command is a version of the chat that includes built-in MCP tools (web search, file management, process execution, and skills). It also reads instructions from an `AGENTS.md` file in your current directory, plus optional user info from `.agents/USER.md` (current dir first, then the home dir, first found wins).
 
 ```sh
 $ llmkit agent --openai http://localhost:9931/v1 --conversation-store ~/chats/project.jsonl
 ```
 
-- **Persistence**: Use `--conversation-store <file>` to save your chat history and resume it later.
-- **Safety**: Use `--read-only` to hide the file-writing built-in tools (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`). Search and read tools stay; the helper subagent inherits the restriction.
-- **Notifications**: `--bell` rings the terminal bell when the llm ends a turn (both `repl` and `agent`); `--end-turn-command '<command>'` runs a shell command instead, e.g. `--end-turn-command 'notify-send llmkit done'`. They fire on every turn end - success, interruption, or failure.
-- **Helper setup**: `--helper-model <name>` and `--helper-reasoning-effort <value>` give the `helper` subagent its own model and reasoning effort from boot; without them the helper inherits the session's. The `/helper-model` and `/helper-thinking` commands change them mid-session (`inherit` follows the session again).
+- Persistence: Use `--conversation-store <file>` to save your chat history and resume it later.
+- Safety: Use `--read-only` to hide the file-writing built-in tools (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`). Search and read tools stay. The helper subagent inherits the restriction.
+- Notifications: `--bell` rings the terminal bell when the llm ends a turn (both `repl` and `agent`). `--end-turn-command '<command>'` runs a shell command instead, for example `--end-turn-command 'notify-send llmkit done'`. They fire on every turn end: success, interruption, or failure.
+- Helper setup: `--helper-model <name>` and `--helper-reasoning-effort <value>` give the `helper` subagent its own model and reasoning effort from boot. Without them the helper inherits the session's. The `/helper-model` and `/helper-thinking` commands change them mid-session (`inherit` follows the session again).
 
 ### One-off Calls
 For scripts or simple questions, use the `call` command. It takes one prompt and returns one answer.
@@ -37,19 +37,19 @@ $ llmkit call --openai http://localhost:9931/v1 \
       --prompt "hello, how are you?"
 ```
 
-- **Piping**: Use `--prompt -` to read from stdin:
+- Piping: Use `--prompt -` to read from stdin:
   `ANSWER=$(llmkit call --openai "$API_BASE" --prompt - < input.txt)`
 
 ## Advanced Tools
 
 ### Integration and Automation
-- **`runner`**: For external applications. It reads JSONL records from stdin and writes JSONL records to stdout.
-- **`agent-as-tool`**: Exposes an agent conversation as a single tool for other MCP servers.
-- **`mcp-proxy`**: Curates and re-describes upstream MCP servers.
+- `runner`: For external applications. It reads JSONL records from stdin and writes JSONL records to stdout.
+- `agent-as-tool`: Exposes an agent conversation as a single tool for other MCP servers.
+- `mcp-proxy`: Curates and re-describes upstream MCP servers.
 
 ### MCP Server Management
-- **`builtin-mcp`**: A built-in server providing tools for web search, file operations, process control, and skills.
-- **`mcp-repl`**: A debugging console to test tools from a specific MCP server.
+- `builtin-mcp`: A built-in server providing tools for web search, file operations, process control, and skills.
+- `mcp-repl`: A debugging console to test tools from a specific MCP server.
 
 ```sh
 $ llmkit mcp-repl --stdio 'llmkit builtin-mcp'
@@ -67,10 +67,10 @@ Description: Introduction: Generate and Test Search is a heuristic search techni
 ```
 
 ### Monitoring and Debugging
-- **`prettyprint`**: Renders a recorded JSONL conversation file into a human-readable format.
-- **`compaction`**: Compacts a recorded JSONL conversation: replaces tool response content, drops tool and thinking records at higher levels.
-- **`proxy`**: A local HTTP server that forwards traffic to an LLM and prints the conversation to your terminal in real-time.
-- **`models`**: Lists available models from an endpoint.
+- `prettyprint`: Renders a recorded JSONL conversation file into a human-readable format.
+- `compaction`: Compacts a recorded JSONL conversation: replaces tool response content, drops tool and thinking records at higher levels.
+- `proxy`: A local HTTP server that forwards traffic to an LLM and prints the conversation to your terminal in real-time.
+- `models`: Lists available models from an endpoint.
 
 ## Command Line Reference
 
@@ -95,11 +95,11 @@ Description: Introduction: Generate and Test Search is a heuristic search techni
 ### Call and REPL Flags
 Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and the API base URL.
 
-- `<api_base>`: The endpoint base URL (e.g., `http://localhost:9931/v1`).
+- `<api_base>`: The endpoint base URL (for example, `http://localhost:9931/v1`).
 - `--key <token>`: API key.
 - `--model <name>`: Model name.
 - `--max-tokens <n>`: Limit output tokens.
-- `--reasoning-effort <value>`: Control reasoning depth (e.g., `high`, `medium`, `low`).
+- `--reasoning-effort <value>`: Control reasoning depth (for example, `high`, `medium`, `low`).
 - `--system-prompt <text>`: Set the system instructions.
 - `--prompt <text|->`: (Call only) The prompt to send.
 - `--header <name>=<value>`: Custom HTTP header.
@@ -129,8 +129,8 @@ Requires one transport flag.
 
 ### Dependencies
 - Linux environment with C11 compiler.
-- **cJSON** (`libcjson-dev`).
-- **libcurl** (`libcurl4-openssl-dev`).
+- cJSON (`libcjson-dev`).
+- libcurl (`libcurl4-openssl-dev`).
 - pthreads.
 
 ```sh
@@ -141,4 +141,9 @@ make check    # Run self-check tests
 Windows builds are performed via msys2. Mac builds are performed via osxcross. See `tools/package.sh`.
 
 ### License
-Distributed under the European Union Public Licence v1.2 (EUPL-1.2).
+Copyright (c) 2026 Daniele Guttuso
+Distributed under the European Union Public Licence v1.2 (EUPL-1.2), `SPDX-License-Identifier: EUPL-1.2`.
+The full license text is available at <https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12> and in the official translations published there.
+By EUPL sec.13, the work is also additionally distributable under later EUPL versions.
+Where the license so provides, it is also distributable under the GPL-2.0 / GPL-3.0 / LGPL / AGPL / MPL / CeCILL compatible-list licenses.
+

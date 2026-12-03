@@ -24,14 +24,14 @@ wire, `<api_base>` is the positional upstream base URL.
 | method | behavior |
 |---|---|
 | `initialize` | answers `protocolVersion:1`, `loadSession:false`, all `promptCapabilities` false, `authMethods:[]` |
-| `session/new` | `{cwd, mcpServers[]}` -> `{sessionId, modes:[]}`; one engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions may carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` is ignored (attach servers with `--mcp-proxy`) |
+| `session/new` | `{cwd, mcpServers[]}` -> {sessionId, modes:[]}`. One engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions can carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` is ignored (attach servers with `--mcp-proxy`) |
 | `session/prompt` | text blocks joined with `\n` into one user record, the turn runs to completion streaming `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`), the answer carries the mapped `stopReason` (`end_turn`, `max_tokens`, `refusal`, `cancelled`) |
-| `session/cancel` | raises the engine's stop flag; the in-flight turn ends at its next boundary and its prompt answers `stopReason:"cancelled"`; no-op with no turn running |
+| `session/cancel` | raises the engine's stop flag. The in-flight turn ends at its next boundary and its prompt answers `stopReason:"cancelled"`. With no turn running it is a no-op |
 
 Unknown methods answer `-32601`, malformed lines `-32700`. Batches are
 rejected. Notifications are never answered.
 
-Only the protocol rides stdout; every log line goes to stderr, so
+Only the protocol rides stdout. Every log line goes to stderr, so
 piped transcripts stay clean JSON Lines.
 
 ## --bundle full|read-only
@@ -43,10 +43,10 @@ The agent package attached at `session/new`:
   and the bundled deepwiki server (an `mcp-proxy` wrapper renaming its
   tools `repo_topics`/`repo_info`/`repo_ask`).
 - `read-only`: the same, but the built-in server hides its
-  file-writing tools (`--read-only`); deepwiki stays, it is read-only
+  file-writing tools (`--read-only`). Deepwiki stays, it is read-only
   by nature.
 - no bundle: a plain llm conversation - no default prompt (only
-  `--system-prompt`), no built-in tools, no deepwiki; `--mcp-proxy`
+  `--system-prompt`), no built-in tools, no deepwiki. `--mcp-proxy`
   configs still apply.
 
 A `--mcp-proxy` server named `deepwiki` wins over the bundled one.
@@ -79,14 +79,14 @@ Notes:
   dir as the fallback), and the parent never chdirs - so
   mixed-cwd sessions stay isolated.
 - `session/prompt` accepts text blocks only (the advertised
-  `promptCapabilities` are all false); anything else answers
+  `promptCapabilities` are all false). Anything else answers
   `-32602`.
 
 ## Implementation
 
-`src/acp.c`. The framing loop owns stdin/stdout; a detached reader
+`src/acp.c`. The framing loop owns stdin/stdout. A detached reader
 thread parses lines into a queue so `session/cancel` lands while a
 turn runs. The engine bridge reuses the `call`/`repl` machinery
 (`call_compile`, `call_build_agent_tools`, `repl_deepwiki_build`,
-`inject_agents_md`); the engine's emit sink translates records into
+`inject_agents_md`). The engine's emit sink translates records into
 `session/update` notifications (`acp_record_to_update`).

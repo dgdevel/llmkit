@@ -9,12 +9,12 @@ ACP (agentclientprotocol.com, spec at agentclientprotocol.com/protocol/v1)
 is Zed Industries' protocol standardizing editor <-> coding-agent
 communication, same role LSP plays for language servers.
 
-- Wire: JSON-RPC 2.0, **newline-delimited JSON over stdio** (one message
+- Wire: JSON-RPC 2.0, newline-delimited JSON over stdio (one message
   per line). NOT Content-Length framed like LSP.
 - Protocol version: `1` (integer, breaking-change only).
 - Roles: client = editor (Zed, JetBrains), agent = us.
-- Transport-agnostic on paper, but editors spawn agents as **stdio
-  subprocesses**. Zed has no TCP connect option for agent servers.
+- Transport-agnostic on paper, but editors spawn agents as stdio
+  subprocesses. Zed has no TCP connect option for agent servers.
 
 ## 2. Protocol surface (what we must implement)
 
@@ -73,7 +73,7 @@ Not required: llmkit builtin tools do own file I/O; we never call these.
 }}
 ```
 - Zed spawns process, talks ndjson JSON-RPC on its stdio.
-- **`--listen` is useless for Zed**: it will not connect over TCP.
+- `--listen` is useless for Zed: it will not connect over TCP.
   Value is for other tooling / remote use: accept TCP connections that
   speak the same ndjson JSON-RPC per connection.
 

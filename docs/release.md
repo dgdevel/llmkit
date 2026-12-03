@@ -2,8 +2,8 @@
 
 This page explains how a version gets staged, then tagged and published. The scripts are the source of truth. This page is the map. The work is split in two halves that run on two different machines:
 
-- **stage** - inside the build container (docker available, no github access needed): tests, version-stamped build, tarball, distro packages, checksums. Everything lands in `dist/`.
-- **publish** - outside the container, on a machine with `gh` (installed and authenticated with `gh auth login`): verify `dist/`, tag, push, create the GitHub release and upload.
+- stage: inside the build container (docker available, no github access needed). It runs tests, the version-stamped build, the tarball, distro packages, and checksums. Everything lands in `dist/`.
+- publish: outside the container, on a machine with `gh` (installed and authenticated with `gh auth login`). It makes sure that `dist/` is complete, then tags, pushes, creates the GitHub release and uploads.
 
 The split exists because the build container has docker but no `gh` credentials, and leaking those into the container is not wanted.
 
@@ -21,7 +21,13 @@ tools/publish.sh v1.2.3      # or: make publish TAG=v1.2.3 (outside, needs gh)
 
 [tools/stage.sh](../tools/stage.sh) runs these steps in order:
 
-1. Guards. The script refuses to start unless all of these hold: the tag matches `v1.2`/`v1.2.3`, the tag does not exist yet, the working tree is clean (no uncommitted and no untracked files), and HEAD is not ahead of the upstream branch. Everything fails before anything is built.
+1. Guards. The script refuses to start unless all of these hold:
+   - The tag matches `v1.2`/`v1.2.3`.
+   - The tag does not exist yet.
+   - The working tree is clean (no uncommitted and no untracked files).
+   - HEAD is not ahead of the upstream branch.
+
+   Everything fails before anything is built.
 2. Tests. `make check` runs the full selfcheck suite.
 3. Build. The binary is rebuilt with the version stamped in. `llmkit version` reports `1.2.3`. The stamp comes from the `VERSION=` make variable and the `#ifndef LLMKIT_VERSION` guard in `src/llmkit.h`.
 4. Tarball. The build produces `dist/llmkit-v1.2.3-<os>-<arch>.tar.gz` with the binary, `LICENSE.md`, and `README.md` inside a top-level directory.
@@ -33,7 +39,7 @@ tools/publish.sh v1.2.3      # or: make publish TAG=v1.2.3 (outside, needs gh)
 
 [tools/publish.sh](../tools/publish.sh) runs these steps in order:
 
-1. Guards. Same tag/tree checks as stage.sh, plus: `gh` installed and authenticated, `dist/` present with `checksums-v1.2.3.txt` for this tag, and `dist/.staged-commit` matching `HEAD`. A mismatch means the checkout and the artifacts drifted apart between the two halves - checkout the staged commit or re-stage.
+1. Guards. Same tag/tree checks as stage.sh, plus: `gh` installed and authenticated, `dist/` present with `checksums-v1.2.3.txt` for this tag, and `dist/.staged-commit` matching `HEAD`. A mismatch means the checkout and the artifacts drifted apart between the two halves. Check out the staged commit or re-stage.
 2. Checksums. `sha256sum -c` re-verifies every artifact, so a corrupted copy out of the container dies before anything is tagged.
 3. Tag and push. The annotated tag goes to `HEAD`, which is already verified to be the commit the artifacts were built from.
 4. Release. `gh release create` uploads everything in `dist/` (the dotfile stamp is not matched by the glob and never uploaded). The release body comes from [tools/release-notes.sh](../tools/release-notes.sh) via `--notes-file`. It contains a which-file-for-which-system table generated from what is actually in `dist/` (rows appear only for artifacts that were built), followed by the auto-generated changelog (commits since the previous release) fetched through the `generate-notes` api and appended. The changelog is the text that `--generate-notes` produces, below the table.
@@ -81,7 +87,7 @@ A dynamically linked binary runs on the glibc of its build host or newer, never 
 - windows: fully static, built from source. The cross container (`africanfuture/msys2-base:linux-latest`) is arch linux with the mingw-w64 toolchain and no target curl/cjson. `tools/pkg/win.sh` cross-builds a pinned libcurl (schannel, every optional third-party dependency off: the `.a` needs only `ws2_32`/`crypt32` and friends) and the pinned cjson, then links `llmkit.exe` fully static. No dlls, no ca bundle (schannel uses the windows cert store), windows 10+. The installed curl prefix is cached across runs in `${XDG_CACHE_HOME:-$HOME/.cache}/llmkit-pkg/win` (bind-mounted into the container at `/pkgcache`). A stamp of the curl version, the triplet, and the configure flags decides reuse. Only the first build compiles curl. Later releases copy it. Delete that dir to force a rebuild.
 - macOS: cross-compiled with osxcross. The toolchain image (`crazymax/osxcross:11.3`, MacOSX 11.3 SDK, `OSX_VERSION_MIN=10.13`) is `FROM scratch`. It holds the `/osxcross` directory with the `o64-clang` wrappers, the cctools `ld64`/`ar`/`strip`, and the SDK. [tools/pkg/mac.Dockerfile](../tools/pkg/mac.Dockerfile) copies it into a stock ubuntu (`tools/package.sh` builds that as `llmkit-osxcross:11.3` on first use). There `tools/pkg/mac.sh` cross-builds a pinned openssl and a pinned libcurl against it (every optional third-party dependency off) and the pinned cjson exactly like `win`. Then it links `llmkit` against libSystem only. A fully static darwin binary does not exist, so the zip holds the binary, the license, and the readme. CA verification anchors at `/etc/ssl/cert.pem`, the trust store that macOS itself ships (curl dropped its secure-transport backend in 8.22.0, so apple-system TLS via libcurl is not an option). x86_64 only for now (`-mmacosx-version-min=10.13`). Apple silicon runs it via rosetta 2. A lipo universal binary needs an arm64-capable image. The ssl + curl prefixes cache in `${XDG_CACHE_HOME:-$HOME/.cache}/llmkit-pkg/mac` like the windows one.
 - versioning. Tag `v1.2.3` gives package versions `1.2.3-1` (deb/arch) and `1.2.3-1.<disttag>` (rpm). The release tarball keeps the leading `v`.
-- fail fast. A failed target aborts the whole run. Rerun with the remaining target list, e.g. `tools/package.sh v1.2.3 rpm-el9 arch`.
+- fail fast. A failed target aborts the whole run. Rerun with the remaining target list, for example `tools/package.sh v1.2.3 rpm-el9 arch`.
 
 ## adding a target
 
