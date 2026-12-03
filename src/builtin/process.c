@@ -447,6 +447,7 @@ static bool proc_mktemp_pair(char *opath, size_t osz, FILE **of,
 #endif
 }
 
+#ifndef _WIN32
 /* whether the cmdline carries shell syntax: quotes, pipes,
    redirection, expansion, globbing, comments, leading assignment or
    newline-separated commands. false means "a single command with
@@ -487,7 +488,6 @@ static bool proc_needs_shell(const char *s) {
    test on some systems, echo where no binary exists) has no
    executable and lands in the shell. returns a malloc'd path, NULL
    when nothing executable is found */
-#ifndef _WIN32
 static char *proc_resolve_exec(const char *name) {
     if (!*name) return NULL;
     if (strchr(name, '/')) {
@@ -537,6 +537,7 @@ static void proc_free_argv(char **argv) {
    established there is no quote, escape, expansion or glob in it, so
    the words come out exactly as a shell would split them). returns
    argc, or -1 on out of memory. always NULL-terminated */
+#ifndef _WIN32
 static int proc_split_args(const char *s, char ***out) {
     char **argv = NULL;
     int n = 0, cap = 0;
@@ -579,12 +580,14 @@ static int proc_split_args(const char *s, char ***out) {
     *out = argv;
     return n;
 }
+#endif /* !_WIN32 */
 
 #ifdef _WIN32
 
 /* powershell -File <script>, stdin on NUL, stdout and stderr on two
    pipes so the streams stay distinguishable */
 static int proc_spawn(const char *cmdline, proc_rec_t *p) {
+    (void)cmdline; /* windows runs the script below, not the line */
     p->hproc = NULL;
     p->out_fd = -1;
     p->err_fd = -1;
