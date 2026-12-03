@@ -127,7 +127,7 @@ engine_t *engine_new(emit_fn emit, void *ctx) {
     engine_t *e = calloc(1, sizeof *e);
     e->emit = emit;
     e->emit_ctx = ctx;
-    e->mcp = (struct mcp_mgr *)mcp_mgr_new();
+    e->mcp = (struct mcp_servers *)mcp_servers_new();
     e->tools = (struct tool_listing *)&e->mcp->listing;
     e->stream_interval = 1.0;
     e->tool_call_timeout = -1;
@@ -144,7 +144,7 @@ void engine_free(engine_t *e) {
     cJSON_Delete(e->system);
     cJSON_Delete(e->tools_cfg);
     tlist_clear(&e->tr);
-    mcp_mgr_free((mcp_mgr_t *)e->mcp);
+    mcp_servers_free((mcp_servers_t *)e->mcp);
     if (e->wire) e->wire->destroy(e->wire);
     for (size_t i = 0; i < e->npending; i++) cJSON_Delete(e->pending[i]);
     free(e->pending);
@@ -168,10 +168,10 @@ void engine_emit_record(engine_t *e, cJSON *rec) {
 void engine_set_vision(engine_t *e, bool on) {
     if (!e || e->vision_tool == on) return;
     e->vision_tool = on;
-    ((mcp_mgr_t *)e->mcp)->vision = on;
+    ((mcp_servers_t *)e->mcp)->vision = on;
     /* rebuild the listing so the entry appears/disappears now (reconcile
        rebuilds it on every tools-record change too) */
-    mcp_listing_rebuild((mcp_mgr_t *)e->mcp);
+    mcp_listing_rebuild((mcp_servers_t *)e->mcp);
 }
 
 void engine_tool_preview(engine_t *e, const char *tool, const char *id,
@@ -438,7 +438,7 @@ static int apply_steering(engine_t *e) {
         if (k == R_TOOLS) {
             cJSON_Delete(e->tools_cfg);
             e->tools_cfg = cJSON_Duplicate(tree, 1);
-            int rc = mcp_reconcile((mcp_mgr_t *)e->mcp, e, e->tools_cfg);
+            int rc = mcp_reconcile((mcp_servers_t *)e->mcp, e, e->tools_cfg);
             if (rc) {
                 cJSON_Delete(tree);
                 e->npending = 0;
@@ -478,7 +478,7 @@ int engine_start(engine_t *e) {
     int rc = engine_validate_start(e);
     if (rc) return rc;
     if (e->tools_cfg) {
-        rc = mcp_reconcile((mcp_mgr_t *)e->mcp, e, e->tools_cfg);
+        rc = mcp_reconcile((mcp_servers_t *)e->mcp, e, e->tools_cfg);
         if (rc) return rc;
     }
     e->running = true;
@@ -514,19 +514,14 @@ const cJSON *wire_io_get(engine_t *e, const char *field) {
 
 /* the completed wire turn's token usage as an {"input_tokens":...,
    "output_tokens":...} tree, NULL when the endpoint reported none */
-char *wire_usage_json(const wire_t *w) {
-    bool in = false, out = false;
+static cJSON *wire_usage_tree(const wire_t *w) {
     double vin = 0, vout = 0;
-    if (!w) return NULL;
-    if (w->usage && w->usage(w, &vin, &vout, &in, &out)) {
-        buf_t b;
-        buf_init(&b);
-        buf_appendf(&b, "{\"input_tokens\":%.0f,\"output_tokens\":%.0f}",
-                    vin, vout);
-        char *j = b.data;
-        return j;
-    }
-    return NULL;
+    bool in = false, out = false;
+    if (!w || !w->usage || !w->usage(w, &vin, &vout, &in, &out)) return NULL;
+    cJSON *u = cJSON_CreateObject();
+    cJSON_AddNumberToObject(u, "input_tokens", vin);
+    cJSON_AddNumberToObject(u, "output_tokens", vout);
+    return u;
 }
 
 void append_tool_json(buf_t *b, const tool_entry_t *t, const char *schema_field,
@@ -604,27 +599,21 @@ static int vision_load_image(engine_t *e, cJSON *args, buf_t *text_out,
     return 0;
 }
 
-static int default_tool_exec(engine_t *e, const char *tool, cJSON *args,
-                             buf_t *text_out, bool *is_error, char *err,
-                             size_t errsz, double *u_in, double *u_out,
-                             bool *u_have) {
-    return mcp_call((mcp_mgr_t *)e->mcp, tool, args, text_out, is_error, err,
-                    errsz, e->tool_call_timeout, u_in, u_out, u_have);
-}
-
 static void run_tool(engine_t *e, trec_t *r) {
     buf_t text;
     buf_init(&text);
     bool is_err = false;
     char err[512] = "";
-    double u_in = 0, u_out = 0;
-    bool u_have = false;
+    e->usage = (mcp_usage_t){0};
     int rc = 0;
     if (e->vision_tool && r->tool && !strcmp(r->tool, "load_image")) {
         rc = vision_load_image(e, r->args, &text, &is_err, err, sizeof err);
-    } else {
+    } else if (e->tool_exec) {
         rc = e->tool_exec(e, r->tool, r->args, &text, &is_err, err,
-                          sizeof err, &u_in, &u_out, &u_have);
+                          sizeof err);
+    } else {
+        rc = mcp_call((mcp_servers_t *)e->mcp, r->tool, r->args, &text, &is_err,
+                      err, sizeof err, e->tool_call_timeout, &e->usage);
     }
     if (rc == 2) {
         engine_emit_record(e, rec_tool_response(
@@ -646,7 +635,7 @@ static void run_tool(engine_t *e, trec_t *r) {
         cJSON *rec =
             rec_tool_response(r->id, text.data ? text.data : "", is_err);
         /* helper-reported usage rides the ok-branch record (design) */
-        if (u_have) rec_attach_usage(rec, u_in, u_out);
+        if (e->usage.have) rec_attach_usage(rec, e->usage.in, e->usage.out);
         engine_emit_record(e, rec);
         if (is_err)
             engine_emit_error(e, EC_TOOL_FAILED,
@@ -680,7 +669,7 @@ static void synth_tool_response(engine_t *e, trec_t *r, const char *msg) {
    (design sec.8/12) */
 static void engine_mcp_shutdown(engine_t *e) {
     if (e->keep_mcp) return;
-    mcp_kill_all((mcp_mgr_t *)e->mcp);
+    mcp_kill_all((mcp_servers_t *)e->mcp);
 }
 
 /* the drop rule's report: records that never received a flush */
@@ -784,7 +773,6 @@ static bool llm_error_retryable(const cJSON *rec, double *retry_after) {
 int engine_run(engine_t *e) {
     long turns = 0;
     long retries = 0; /* consecutive retried llm calls; reset on success */
-    if (!e->tool_exec) e->tool_exec = default_tool_exec;
     for (;;) {
         if (g_stop_flag) {
             /* records received before the stop still get the drop rule */
@@ -810,13 +798,8 @@ int engine_run(engine_t *e) {
             cJSON_AddStringToObject(out.final_rec, "timestamp", ts);
             cJSON_AddNumberToObject(out.final_rec, "duration_s", turn_s);
             if (e->wire) {
-                char *u = wire_usage_json(e->wire);
-                if (u) {
-                    cJSON *ut = cJSON_Parse(u);
-                    free(u);
-                    if (ut)
-                        cJSON_AddItemToObject(out.final_rec, "usage", ut);
-                }
+                cJSON *ut = wire_usage_tree(e->wire);
+                if (ut) cJSON_AddItemToObject(out.final_rec, "usage", ut);
             }
         }
         if (kind == TURN_FATAL) {
@@ -895,7 +878,7 @@ int engine_run(engine_t *e) {
                     continue;
                 }
                 run_tool(e, r);
-                if (mcp_tool_is_terminal((mcp_mgr_t *)e->mcp, r->tool)) {
+                if (mcp_tool_is_terminal((mcp_servers_t *)e->mcp, r->tool)) {
                     term = true;
                     free(e->terminal_id);
                     e->terminal_id = strdup(r->id);
@@ -1108,7 +1091,7 @@ int cmd_runner(int argc, char **argv) {
     }
     if (started) code = engine_run(e);
 done:
-    mcp_kill_all((mcp_mgr_t *)e->mcp);
+    mcp_kill_all((mcp_servers_t *)e->mcp);
     engine_free(e);
     return code;
 }

@@ -656,10 +656,10 @@ int mcp_repl_run(const mcp_repl_cfg_t *c, int in_fd, FILE *out) {
             goto done;
         }
     }
-    rc = mcp_reconcile((mcp_mgr_t *)e->mcp, e, trec);
+    rc = mcp_reconcile((mcp_servers_t *)e->mcp, e, trec);
     cJSON_Delete(trec);
     if (rc) goto done; /* the sink rendered the error record */
-    mcp_server_t *srv = mcp_find((mcp_mgr_t *)e->mcp, SRV_NAME);
+    mcp_server_t *srv = mcp_find((mcp_servers_t *)e->mcp, SRV_NAME);
     if (!srv || !srv->connected) {
         rc = EXIT_CONNECT_FAILED;
         goto done;

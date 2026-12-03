@@ -1154,7 +1154,7 @@ static int slash_cd(slash_state_t *sl, const char *arg, engine_t *e) {
         return 1;
     }
     /* the tool children that carry a cwd: gone, reconcile respawns */
-    mcp_drop_stdio((mcp_mgr_t *)e->mcp);
+    mcp_drop_stdio((mcp_servers_t *)e->mcp);
     /* the system block the model reads before its next turn */
     buf_t blk;
     buf_init(&blk);

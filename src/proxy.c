@@ -178,7 +178,7 @@ int proxy_resolve_and_build(proxy_state_t *p) {
     engine_t tmpeng;
     memset(&tmpeng, 0, sizeof tmpeng);
     tmpeng.emit = NULL; /* no record channel */
-    if (mcp_reconcile(p->mgr, &tmpeng, p->tools_record)) {
+    if (mcp_reconcile(p->servers, &tmpeng, p->tools_record)) {
         proxy_fatal(p, "required upstream server failed to connect");
         return -1;
     }
@@ -216,7 +216,7 @@ int proxy_resolve_and_build(proxy_state_t *p) {
                         srv);
             return -1;
         }
-        mcp_server_t *server = mcp_find(p->mgr, srv);
+        mcp_server_t *server = mcp_find(p->servers, srv);
         if (!server || !server->connected) {
             /* dropped with the failed server */
             continue;
@@ -269,7 +269,7 @@ int proxy_resolve_and_build(proxy_state_t *p) {
             memset(&p->ex[i], 0, sizeof p->ex[i]);
         }
     } else {
-        const tool_listing_t *tl = mcp_listing(p->mgr);
+        const tool_listing_t *tl = mcp_listing(p->servers);
         for (size_t i = 0; i < tl->n; i++) {
             bool hidden = false;
             for (size_t j = 0; j < p->nex; j++)
@@ -431,10 +431,10 @@ int proxy_handle(void *ctx, const char *method, cJSON *params,
        from a client that treats this as a plain mcp server - forward it
        to the first connected upstream and relay the result verbatim.
        Notifications among these take no reply (the loop drops rc 2). */
-    if (p->mgr->n) {
+    if (p->servers->n) {
         cJSON *result = NULL;
         char err[512] = "";
-        int rc = mcp_request_raw(p->mgr->v[0], method, params, &result, err,
+        int rc = mcp_request_raw(p->servers->v[0], method, params, &result, err,
                                  sizeof err, -1);
         if (rc != 0) {
             *errmsg_out = strdup(err[0] ? err : "upstream call failed");
@@ -456,12 +456,12 @@ void proxy_state_init(proxy_state_t *p) {
     memset(p, 0, sizeof *p);
     p->ok = true;
     p->first = true;
-    p->mgr = mcp_mgr_new();
+    p->servers = mcp_servers_new();
 }
 
 void proxy_state_free(proxy_state_t *p) {
-    mcp_kill_all(p->mgr);
-    mcp_mgr_free(p->mgr);
+    mcp_kill_all(p->servers);
+    mcp_servers_free(p->servers);
     for (size_t i = 0; i < p->nex; i++) exposed_entry_free(&p->ex[i]);
     free(p->ex);
     cJSON_Delete(p->tools_record);

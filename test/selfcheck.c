@@ -276,13 +276,9 @@ typedef struct ftool_script {
 ftool_script_t g_ftools;
 
 static int ftool_exec(engine_t *e, const char *tool, cJSON *args,
-                      buf_t *text_out, bool *is_error, char *err, size_t errsz,
-                      double *u_in, double *u_out, bool *u_have) {
+                      buf_t *text_out, bool *is_error, char *err, size_t errsz) {
     (void)args;
     (void)is_error;
-    (void)u_in;
-    (void)u_out;
-    if (u_have) *u_have = false;
     ftool_t *t =
         &g_ftools.v[g_ftools.pos < g_ftools.n ? g_ftools.pos++ : g_ftools.n - 1];
     check(t->tool && !strcmp(t->tool, tool), "tool executed in order");
@@ -351,7 +347,7 @@ static int feed_line(engine_t *e, const char *json) {
 /* ================= 1. prefix invariant ================= */
 
 static void add_tool(engine_t *e, const char *name, const char *desc) {
-    mcp_mgr_t *m = (mcp_mgr_t *)e->mcp;
+    mcp_servers_t *m = (mcp_servers_t *)e->mcp;
     tool_listing_t *tl = &m->listing;
     if (tl->n == tl->cap) {
         tl->cap = tl->cap ? tl->cap * 2 : 8;
@@ -929,7 +925,7 @@ static void test_validation(void) {
 
     /* an over-long tool server prefix is rejected, not truncated */
     {
-        mcp_mgr_t *mm = mcp_mgr_new();
+        mcp_servers_t *mm = mcp_servers_new();
         buf_t ltool;
         buf_init(&ltool);
         for (int i = 0; i < 300; i++) buf_append_byte(&ltool, 'a');
@@ -939,12 +935,12 @@ static void test_validation(void) {
         buf_init(&lout);
         bool liserr = false;
         int lrc = mcp_call(mm, ltool.data, NULL, &lout, &liserr, lerr,
-                           sizeof lerr, -1, NULL, NULL, NULL);
+                           sizeof lerr, -1, NULL);
         check(lrc == 1 && strstr(lerr, "too long") != NULL,
               "mcp_call rejects an over-long server prefix");
         buf_free(&ltool);
         buf_free(&lout);
-        mcp_mgr_free(mm);
+        mcp_servers_free(mm);
     }
     cap_destroy(&cap);
     validation_image_cases();
@@ -1336,7 +1332,7 @@ static void test_vision_tool(void) {
     {
         engine_t *e = engine_new(cap_fn, &cap);
         engine_set_vision(e, true);
-        const tool_listing_t *tl = mcp_listing((mcp_mgr_t *)e->mcp);
+        const tool_listing_t *tl = mcp_listing((mcp_servers_t *)e->mcp);
         check(tl->n == 1, "vision: listing has one entry with flag on");
         if (tl->n == 1) {
             check_str(tl->v[0].exposed_name, "load_image",
@@ -1348,10 +1344,10 @@ static void test_vision_tool(void) {
             free(s);
         }
         engine_set_vision(e, false);
-        tl = mcp_listing((mcp_mgr_t *)e->mcp);
+        tl = mcp_listing((mcp_servers_t *)e->mcp);
         check(tl->n == 0, "vision: flag off removes the entry");
         engine_set_vision(e, true);
-        tl = mcp_listing((mcp_mgr_t *)e->mcp);
+        tl = mcp_listing((mcp_servers_t *)e->mcp);
         check(tl->n == 1, "vision: flag back on re-adds the entry");
         engine_free(e);
     }
@@ -1608,9 +1604,9 @@ static void test_vision_tool(void) {
         buf_init(&out);
         char err[256];
         bool ie = false;
-        int rc = mcp_call((mcp_mgr_t *)e->mcp, "load_image",
+        int rc = mcp_call((mcp_servers_t *)e->mcp, "load_image",
                           cJSON_Parse("{\"path\":\"x\"}"), &out, &ie, err,
-                          sizeof err, -1, NULL, NULL, NULL);
+                          sizeof err, -1, NULL);
         check(rc == 1, "vision: direct mcp_call returns 1");
         check(strstr(err, "engine-internal") != NULL,
               "vision: mcp_call err names engine-internal");
@@ -2053,8 +2049,8 @@ static void test_mcp_stdio(void) {
              "{\"type\":\"stdio\",\"name\":\"helper\","
              "\"command_line\":\"python3 /tmp/llmkit-test-fake-helper-mcp.py\"}]}");
     cJSON *trec = cJSON_Parse(tools);
-    check(mcp_reconcile((mcp_mgr_t *)e->mcp, e, trec) == 0, "mcp connect ok");
-    const tool_listing_t *tl = mcp_listing((mcp_mgr_t *)e->mcp);
+    check(mcp_reconcile((mcp_servers_t *)e->mcp, e, trec) == 0, "mcp connect ok");
+    const tool_listing_t *tl = mcp_listing((mcp_servers_t *)e->mcp);
     check(tl->n == 5, "mcp listing has five tools");
     check_str(tl->v[0].exposed_name, "srv.echo", "exposed name is prefixed");
     /* the bundled server and the helper flatten: bare names, no prefix */
@@ -2074,16 +2070,16 @@ static void test_mcp_stdio(void) {
     bool is_error = false;
     char err[256] = "";
     cJSON *args = cJSON_Parse("{\"text\":\"hi\"}");
-    int rc = mcp_call((mcp_mgr_t *)e->mcp, "srv.echo", args, &out, &is_error,
-                      err, sizeof err, 5, NULL, NULL, NULL);
+    int rc = mcp_call((mcp_servers_t *)e->mcp, "srv.echo", args, &out, &is_error,
+                      err, sizeof err, 5, NULL);
     check(rc == 0 && !is_error, "echo call ok");
     check_str(out.data ? out.data : "", "echo: hi", "echo text round trip");
     buf_clear(&out);
     cJSON_Delete(args);
 
     args = cJSON_Parse("{\"text\":\"hi\"}");
-    rc = mcp_call((mcp_mgr_t *)e->mcp, "helper", args, &out, &is_error, err,
-                  sizeof err, 5, NULL, NULL, NULL);
+    rc = mcp_call((mcp_servers_t *)e->mcp, "helper", args, &out, &is_error, err,
+                  sizeof err, 5, NULL);
     check(rc == 0 && !is_error, "the flattened helper call routes");
     check_str(out.data ? out.data : "", "helper: hi",
               "the flattened helper routes to the helper server");
@@ -2093,16 +2089,16 @@ static void test_mcp_stdio(void) {
     /* the flattened builtin tool: bare name, and the legacy dotted form
        of the same tool still routes (old transcripts replay) */
     args = cJSON_Parse("{\"text\":\"hi\"}");
-    rc = mcp_call((mcp_mgr_t *)e->mcp, "echo", args, &out, &is_error, err,
-                  sizeof err, 5, NULL, NULL, NULL);
+    rc = mcp_call((mcp_servers_t *)e->mcp, "echo", args, &out, &is_error, err,
+                  sizeof err, 5, NULL);
     check(rc == 0 && !is_error, "the flattened builtin call routes");
     check_str(out.data ? out.data : "", "echo: hi",
               "the bare name routes to the builtin server");
     buf_clear(&out);
     cJSON_Delete(args);
     args = cJSON_Parse("{\"text\":\"hi\"}");
-    rc = mcp_call((mcp_mgr_t *)e->mcp, "builtin.echo", args, &out, &is_error,
-                  err, sizeof err, 5, NULL, NULL, NULL);
+    rc = mcp_call((mcp_servers_t *)e->mcp, "builtin.echo", args, &out, &is_error,
+                  err, sizeof err, 5, NULL);
     check(rc == 0 && !is_error, "the legacy dotted builtin call routes");
     check_str(out.data ? out.data : "", "echo: hi",
               "the dotted form still routes to the builtin server");
@@ -2111,15 +2107,15 @@ static void test_mcp_stdio(void) {
 
     /* a bare name nothing lists is an error, not a fallthrough */
     args = cJSON_Parse("{}");
-    rc = mcp_call((mcp_mgr_t *)e->mcp, "nope", args, &out, &is_error, err,
-                  sizeof err, 5, NULL, NULL, NULL);
+    rc = mcp_call((mcp_servers_t *)e->mcp, "nope", args, &out, &is_error, err,
+                  sizeof err, 5, NULL);
     check(rc == 1 && strstr(err, "no server prefix") != NULL,
           "unknown bare name reports no server prefix");
     cJSON_Delete(args);
 
     args = cJSON_Parse("{}");
-    rc = mcp_call((mcp_mgr_t *)e->mcp, "srv.boom", args, &out, &is_error, err,
-                  sizeof err, 5, NULL, NULL, NULL);
+    rc = mcp_call((mcp_servers_t *)e->mcp, "srv.boom", args, &out, &is_error, err,
+                  sizeof err, 5, NULL);
     check(rc == 0 && is_error, "isError maps to is_error");
     cJSON_Delete(args);
     buf_free(&out);
@@ -2159,7 +2155,7 @@ static void test_mcp_stdio(void) {
         g_stop_flag = 0;
     }
 
-    mcp_kill_all((mcp_mgr_t *)e->mcp);
+    mcp_kill_all((mcp_servers_t *)e->mcp);
     cJSON_Delete(trec);
     engine_free(e);
     cap_destroy(&cap);
@@ -5201,7 +5197,7 @@ static void test_call(void) {
 
 static void add_tool_term(engine_t *e, const char *name) {
     add_tool(e, name, "terminal tool");
-    mcp_mgr_t *m = (mcp_mgr_t *)e->mcp;
+    mcp_servers_t *m = (mcp_servers_t *)e->mcp;
     m->listing.v[m->listing.n - 1].terminal = true;
 }
 
@@ -8187,16 +8183,16 @@ static void test_terminal_tools(void) {
             "{\"type\":\"tools\",\"tools\":[{\"type\":\"stdio\",\"name\":\"srv\","
             "\"command_line\":\"python3 /tmp/llmkit-test-fake-mcp.py\","
             "\"terminal_tools\":[\"echo\"]}]}");
-        check(mcp_reconcile((mcp_mgr_t *)e->mcp, e, trec) == 0,
+        check(mcp_reconcile((mcp_servers_t *)e->mcp, e, trec) == 0,
               "terminal: reconcile ok with a listed name");
-        check(mcp_tool_is_terminal((mcp_mgr_t *)e->mcp, "srv.echo"),
+        check(mcp_tool_is_terminal((mcp_servers_t *)e->mcp, "srv.echo"),
               "terminal: listed name marks the listing entry");
-        check(!mcp_tool_is_terminal((mcp_mgr_t *)e->mcp, "srv.boom"),
+        check(!mcp_tool_is_terminal((mcp_servers_t *)e->mcp, "srv.boom"),
               "terminal: unmarked tool stays ordinary");
-        check(!mcp_tool_is_terminal((mcp_mgr_t *)e->mcp, "srv.nope"),
+        check(!mcp_tool_is_terminal((mcp_servers_t *)e->mcp, "srv.nope"),
               "terminal: unknown tool is not terminal");
         cJSON_Delete(trec);
-        mcp_kill_all((mcp_mgr_t *)e->mcp);
+        mcp_kill_all((mcp_servers_t *)e->mcp);
         engine_free(e);
 
         e = engine_new(cap_fn, &cap);
@@ -8205,7 +8201,7 @@ static void test_terminal_tools(void) {
             "\"command_line\":\"python3 /tmp/llmkit-test-fake-mcp.py\","
             "\"terminal_tools\":[\"echo\",\"nope\"]}]}");
         cap_reset(&cap);
-        check(mcp_reconcile((mcp_mgr_t *)e->mcp, e, trec) ==
+        check(mcp_reconcile((mcp_servers_t *)e->mcp, e, trec) ==
                   EXIT_INVALID_RECORD,
               "terminal: unlisted name is fatal invalid_record");
         check(cap.n == 1 && !strcmp(cap_field(&cap, 0, "code"), "invalid_record") &&

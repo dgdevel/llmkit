@@ -587,7 +587,7 @@ int cmd_agent(int argc, char **argv) {
     /* connect the seed's own mcp servers; failures are out of channel */
     if (a.eng->tools_cfg) {
         a.eng->emit = NULL; /* no record channel during bootstrap */
-        int rc = mcp_reconcile((mcp_mgr_t *)a.eng->mcp, a.eng, a.eng->tools_cfg);
+        int rc = mcp_reconcile((mcp_servers_t *)a.eng->mcp, a.eng, a.eng->tools_cfg);
         if (rc) {
             fprintf(stderr,
                     "llmkit agent-as-tool: required mcp server failed to "
@@ -599,7 +599,7 @@ int cmd_agent(int argc, char **argv) {
 
     rpc_handler_t h = { agent_handle, &a };
     rpc_serve_stdio(&h);
-    mcp_kill_all((mcp_mgr_t *)a.eng->mcp);
+    mcp_kill_all((mcp_servers_t *)a.eng->mcp);
     engine_free(a.eng);
     tlist_clear(&a.seed);
     cJSON_Delete(a.agent_cfg);

@@ -29,10 +29,10 @@ bool mcp_protocol_supported(const char *rev) {
     return !strcmp(rev, "2026-07-28");
 }
 
-/* ================= mgr ================= */
+/* ================= servers ================= */
 
-mcp_mgr_t *mcp_mgr_new(void) {
-    mcp_mgr_t *m = calloc(1, sizeof *m);
+mcp_servers_t *mcp_servers_new(void) {
+    mcp_servers_t *m = calloc(1, sizeof *m);
     return m;
 }
 
@@ -60,7 +60,7 @@ static void server_free(mcp_server_t *s) {
     free(s);
 }
 
-void mcp_mgr_free(mcp_mgr_t *m) {
+void mcp_servers_free(mcp_servers_t *m) {
     for (size_t i = 0; i < m->n; i++) server_free(m->v[i]);
     free(m->v);
     for (size_t i = 0; i < m->listing.n; i++) {
@@ -71,7 +71,7 @@ void mcp_mgr_free(mcp_mgr_t *m) {
     free(m);
 }
 
-void mcp_kill_all(mcp_mgr_t *m) {
+void mcp_kill_all(mcp_servers_t *m) {
     for (size_t i = 0; i < m->n; i++) {
         mcp_server_t *s = m->v[i];
         if (s->type == MCP_STDIO) spawn_kill(&s->sp);
@@ -82,9 +82,9 @@ void mcp_kill_all(mcp_mgr_t *m) {
    stay - their endpoints never saw the cwd. the tools record still
    names every server: the next mcp_reconcile (engine_start) respawns
    the stdio ones, at spawn cwd = the caller's new directory */
-static void listing_rebuild(mcp_mgr_t *m); /* defined below reconcile */
-void mcp_listing_rebuild(mcp_mgr_t *m);     /* public: engine_set_vision */
-void mcp_drop_stdio(mcp_mgr_t *m) {
+static void listing_rebuild(mcp_servers_t *m); /* defined below reconcile */
+void mcp_listing_rebuild(mcp_servers_t *m);     /* public: engine_set_vision */
+void mcp_drop_stdio(mcp_servers_t *m) {
     for (size_t i = 0; i < m->n;) {
         if (m->v[i]->type != MCP_STDIO) {
             i++;
@@ -97,7 +97,7 @@ void mcp_drop_stdio(mcp_mgr_t *m) {
     listing_rebuild(m); /* the stale snapshots of the dead go */
 }
 
-mcp_server_t *mcp_find(mcp_mgr_t *m, const char *name) {
+mcp_server_t *mcp_find(mcp_servers_t *m, const char *name) {
     for (size_t i = 0; i < m->n; i++)
         if (!strcmp(m->v[i]->name, name)) return m->v[i];
     return NULL;
@@ -515,7 +515,7 @@ static bool cfg_marks_terminal(const cJSON *srv_cfg, const char *tool_name) {
     return false;
 }
 
-static void listing_rebuild(mcp_mgr_t *m) {
+static void listing_rebuild(mcp_servers_t *m) {
     for (size_t i = 0; i < m->listing.n; i++) {
         cJSON_Delete(m->listing.v[i].tool);
         free(m->listing.v[i].exposed_name);
@@ -581,7 +581,7 @@ static void listing_rebuild(mcp_mgr_t *m) {
     }
 }
 
-int mcp_reconcile(mcp_mgr_t *m, engine_t *e, const cJSON *tools_record) {
+int mcp_reconcile(mcp_servers_t *m, engine_t *e, const cJSON *tools_record) {
     const cJSON *list = cJSON_GetObjectItemCaseSensitive(tools_record, "tools");
     size_t want_n =
         (size_t)(cJSON_IsArray(list) ? cJSON_GetArraySize(list) : 0);
@@ -698,11 +698,11 @@ int mcp_reconcile(mcp_mgr_t *m, engine_t *e, const cJSON *tools_record) {
     return 0;
 }
 
-const tool_listing_t *mcp_listing(mcp_mgr_t *m) { return &m->listing; }
+const tool_listing_t *mcp_listing(mcp_servers_t *m) { return &m->listing; }
 
-void mcp_listing_rebuild(mcp_mgr_t *m) { listing_rebuild(m); }
+void mcp_listing_rebuild(mcp_servers_t *m) { listing_rebuild(m); }
 
-bool mcp_tool_is_terminal(mcp_mgr_t *m, const char *tool) {
+bool mcp_tool_is_terminal(mcp_servers_t *m, const char *tool) {
     for (size_t i = 0; i < m->listing.n; i++)
         if (!strcmp(m->listing.v[i].exposed_name, tool))
             return m->listing.v[i].terminal;
@@ -764,9 +764,9 @@ int mcp_request_raw(mcp_server_t *srv, const char *method,
     return 0;
 }
 
-int mcp_call(mcp_mgr_t *m, const char *tool, cJSON *args, buf_t *text_out,
+int mcp_call(mcp_servers_t *m, const char *tool, cJSON *args, buf_t *text_out,
              bool *is_error, char *err, size_t errsz, double timeout,
-             double *u_in, double *u_out, bool *u_have) {
+             mcp_usage_t *usage) {
     /* a dotted name splits server + tool; a bare name is the flattened
        form (the bundled `builtin` and `helper` servers list their tools
        unprefixed): resolve it through the listing so the upstream tool
@@ -838,8 +838,8 @@ int mcp_call(mcp_mgr_t *m, const char *tool, cJSON *args, buf_t *text_out,
     }
     /* structuredContent.usage: helper-reported token counts (design:
        agent-as-tool reports per-invoke usage there) */
-    if (u_have) {
-        *u_have = false;
+    if (usage) {
+        usage->have = false;
         const cJSON *sc =
             cJSON_GetObjectItemCaseSensitive(result, "structuredContent");
         const cJSON *u =
@@ -849,9 +849,9 @@ int mcp_call(mcp_mgr_t *m, const char *tool, cJSON *args, buf_t *text_out,
         const cJSON *uo =
             u ? cJSON_GetObjectItemCaseSensitive(u, "output_tokens") : NULL;
         if (in && uo && cJSON_IsNumber(in) && cJSON_IsNumber(uo)) {
-            if (u_in) *u_in = in->valuedouble;
-            if (u_out) *u_out = uo->valuedouble;
-            *u_have = true;
+            usage->in = in->valuedouble;
+            usage->out = uo->valuedouble;
+            usage->have = true;
         }
     }
     cJSON_Delete(result);

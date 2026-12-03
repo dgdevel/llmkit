@@ -541,14 +541,20 @@ typedef struct wire {
     buf_t last_body; /* request body of the most recent build */
 } wire_t;
 
+/* helper-reported token usage of one tools/call, when the server's
+   structuredContent carries it; have=false when it does not */
+typedef struct mcp_usage {
+    double in, out;
+    bool have;
+} mcp_usage_t;
+
 /* tool execution seam: returns 0 ok, 1 failed (err filled), 2 timeout.
-   text_out is the tool payload; on failure it may carry a message. */
-/* usage out-params carry helper-reported token usage when the tool's
-   structuredContent provides it (NULL-safe) */
+   text_out is the tool payload; on failure it may carry a message.
+   helper-reported token usage lands on the engine's `usage` field
+   (reset by the engine before every call) */
 typedef int (*tool_exec_fn)(struct engine *e, const char *tool, cJSON *args,
                             buf_t *text_out, bool *is_error, char *err,
-                            size_t errsz, double *u_in, double *u_out,
-                            bool *u_have);
+                            size_t errsz);
 
 struct engine {
     /* config snapshots (owned trees) */
@@ -565,7 +571,7 @@ struct engine {
     tlist_t tr;
 
     /* mcp servers (mcp.c) */
-    struct mcp_mgr *mcp;
+    struct mcp_servers *mcp;
     /* ordered tool listing snapshot: entries {server, tool tree} */
     struct tool_listing *tools;
 
@@ -617,6 +623,10 @@ struct engine {
     cJSON *vision_pending_user; /* load_image's image record, emitted
                                     right after its tool_response */
 
+    /* helper-reported token usage of the last tool call (reset per
+       call; run_tool attaches it to the tool_response) */
+    mcp_usage_t usage;
+
     /* seams for tests */
     tool_exec_fn tool_exec;
     wire_t *(*wire_factory)(struct engine *e);
@@ -643,9 +653,6 @@ int engine_stop_orderly(engine_t *e); /* returns EXIT_INTERRUPTED */
 int engine_pre_start_stop(engine_t *e);  /* SIGINT before start; returns exit code */
 void engine_rebuild_options_cache(engine_t *e);
 wire_t *wire_factory_default(engine_t *e);
-/* the last completed turn's token usage, {"input_tokens":..,
-   "output_tokens":..} as text, NULL when the wire reports none */
-char *wire_usage_json(const wire_t *w);
 
 /* stdin reader thread body (arg is the engine) */
 void *stdin_reader_thread(void *arg);
@@ -691,15 +698,15 @@ typedef struct tool_listing {
     size_t n, cap;
 } tool_listing_t;
 
-typedef struct mcp_mgr {
+typedef struct mcp_servers {
     mcp_server_t **v;
     size_t n, cap;
     tool_listing_t listing; /* ordered snapshot, rebuilt by mcp_reconcile */
     bool vision; /* the engine's load_image entry rides every rebuild */
-} mcp_mgr_t;
+} mcp_servers_t;
 
-mcp_mgr_t *mcp_mgr_new(void);
-void mcp_mgr_free(mcp_mgr_t *m);
+mcp_servers_t *mcp_servers_new(void);
+void mcp_servers_free(mcp_servers_t *m);
 /* protocol revision accepted on either side of a connection (server
    config, client initialize) */
 bool mcp_protocol_supported(const char *rev);
@@ -707,15 +714,15 @@ bool mcp_protocol_supported(const char *rev);
    Emits connect_failed error records through e->emit (if set) for
    non-required failures. Returns 0, or exit code 3 if a required server
    failed. */
-int mcp_reconcile(mcp_mgr_t *m, engine_t *e, const cJSON *tools_record);
-const tool_listing_t *mcp_listing(mcp_mgr_t *m); /* ordered snapshot */
+int mcp_reconcile(mcp_servers_t *m, engine_t *e, const cJSON *tools_record);
+const tool_listing_t *mcp_listing(mcp_servers_t *m); /* ordered snapshot */
 /* rebuild the ordered listing from the connected servers (and the
    engine's load_image entry when the vision flag is on) */
-void mcp_listing_rebuild(mcp_mgr_t *m);
-mcp_server_t *mcp_find(mcp_mgr_t *m, const char *name);
+void mcp_listing_rebuild(mcp_servers_t *m);
+mcp_server_t *mcp_find(mcp_servers_t *m, const char *name);
 /* exposed name (server.tool) marked terminal by its server's
    terminal_tools; false when unknown (design sec.6) */
-bool mcp_tool_is_terminal(mcp_mgr_t *m, const char *tool);
+bool mcp_tool_is_terminal(mcp_servers_t *m, const char *tool);
 /* raw call: 0 ok (result tree owned by caller), 1 failed (err), 2 timeout */
 int mcp_call_raw(mcp_server_t *srv, const char *upstream_tool,
                  const cJSON *args, cJSON **result_out, char *err, size_t errsz,
@@ -726,22 +733,25 @@ int mcp_call_raw(mcp_server_t *srv, const char *upstream_tool,
 int mcp_request_raw(mcp_server_t *srv, const char *method,
                     const cJSON *params, cJSON **result_out, char *err,
                     size_t errsz, double timeout);
+/* helper-reported token usage of one tools/call, when the server's
+   structuredContent carries it; have=false when it does not */
 /* call: 0 ok (text_out,is_error), 1 failed (err), 2 timeout */
-int mcp_call(mcp_mgr_t *m,
+int mcp_call(mcp_servers_t *m,
              const char *tool /* server.tool; a bare name matches a
                                  flattened server's listing entry */,
              cJSON *args,
              buf_t *text_out, bool *is_error, char *err, size_t errsz,
              double timeout /*<0 none*/,
-             double *u_in, double *u_out, bool *u_have);
+             mcp_usage_t *usage /* out, NULL-safe: the structuredContent
+                                   .usage helper-reported token counts */);
 /* join a tools/call result's text blocks with \n; text-block count, or
    -1 when a non-text block appears */
 int mcp_content_join(const cJSON *result, buf_t *out);
-void mcp_kill_all(mcp_mgr_t *m);
+void mcp_kill_all(mcp_servers_t *m);
 /* drop the stdio servers only: the session's cwd moved, their children
    carry the stale one; the tools record stays whole, the next
    mcp_reconcile respawns them at the new cwd */
-void mcp_drop_stdio(mcp_mgr_t *m);
+void mcp_drop_stdio(mcp_servers_t *m);
 
 /* json-rpc stdio server loop (agent-as-tool + mcp-proxy) */
 typedef struct rpc_handler {
@@ -809,7 +819,7 @@ typedef struct exposed_tool {
 } exposed_tool_t;
 
 typedef struct proxy_state {
-    mcp_mgr_t *mgr;
+    mcp_servers_t *servers;
     exposed_tool_t *ex;
     size_t nex, capex;
     bool ok;
