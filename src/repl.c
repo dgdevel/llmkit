@@ -2051,6 +2051,30 @@ static int slash_image(slash_state_t *sl, const char *arg) {
     return 0;
 }
 
+/* the empty-line placeholder (design sec.12): dim gray through the
+   editor's hints bridge, gone with the first typed byte, back on
+   every cleared or submitted line - and off under the pickers' own
+   prompts */
+static const char placeholder[] =
+    "Type your prompt (Ctrl-C to stop the turn, Ctrl-D to exit)";
+
+static void sp_ed_set(editor_t *ed, const char *prompt, const char *hint) {
+    ed->prompt = prompt;
+    ed->hint = hint;
+}
+
+/* swap the session prompt for a prompts picker's own, placeholder off:
+   the restore is the caller's. No-op without a tty editor. */
+static void picker_prompt_on(slash_state_t *sl, const char *pp) {
+    if (!sl->ed) return;
+    sp_ed_set(sl->ed, pp, NULL);
+}
+
+static void picker_prompt_off(slash_state_t *sl) {
+    if (!sl->ed) return;
+    sp_ed_set(sl->ed, sl->main_prompt, placeholder);
+}
+
 static int slash_dispatch(slash_state_t *sl, const char *s, engine_t *e) {
     if (!strncmp(s, "/image", 6) && (!s[6] || s[6] == ' ')) {
         const char *arg = s + 6;
@@ -2063,42 +2087,36 @@ static int slash_dispatch(slash_state_t *sl, const char *s, engine_t *e) {
         return 0;
     }
     if (!strcmp(s, "/models")) {
-        if (sl->ed) {
-            /* the bold `model> ` prompt, styled like the session's own */
-            static _Thread_local char pp[80];
-            snprintf(pp, sizeof pp, "%smodel> ", sl->d->st->bold);
-            sl->ed->prompt = pp;
-        }
+        /* the bold `model> ` prompt, styled like the session's own */
+        static _Thread_local char pp[80];
+        snprintf(pp, sizeof pp, "%smodel> ", sl->d->st->bold);
+        picker_prompt_on(sl, pp);
         int r = slash_models(sl, e);
-        if (sl->ed) sl->ed->prompt = sl->main_prompt;
+        picker_prompt_off(sl);
         (void)r; /* both cancel and failure leave the session intact */
         return 0;
     }
     if (!strcmp(s, "/thinking")) {
-        if (sl->ed) {
-            /* the bold `effort> ` prompt, styled like the session's own */
-            static _Thread_local char pp[80];
-            snprintf(pp, sizeof pp, "%seffort> ", sl->d->st->bold);
-            sl->ed->prompt = pp;
-        }
+        /* the bold `effort> ` prompt, styled like the session's own */
+        static _Thread_local char pp[80];
+        snprintf(pp, sizeof pp, "%seffort> ", sl->d->st->bold);
+        picker_prompt_on(sl, pp);
         int r = slash_thinking(sl, e);
-        if (sl->ed) sl->ed->prompt = sl->main_prompt;
+        picker_prompt_off(sl);
         (void)r; /* both cancel and failure leave the session intact */
         return 0;
     }
     if (!strcmp(s, "/helper-model") || !strcmp(s, "/helper-thinking")) {
         const char *field = !strcmp(s, "/helper-model") ? "model"
                                                         : "reasoning_effort";
-        if (sl->ed) {
-            /* the bold `helper model> `/`helper effort> ` prompt */
-            static _Thread_local char pp[96];
-            snprintf(pp, sizeof pp, "%s%s> ", sl->d->st->bold,
-                     !strcmp(field, "model") ? "helper model"
-                                             : "helper effort");
-            sl->ed->prompt = pp;
-        }
+        /* the bold `helper model> `/`helper effort> ` prompt */
+        static _Thread_local char pp[96];
+        snprintf(pp, sizeof pp, "%s%s> ", sl->d->st->bold,
+                 !strcmp(field, "model") ? "helper model"
+                                         : "helper effort");
+        picker_prompt_on(sl, pp);
         int r = slash_helper_pick(sl, e, field);
-        if (sl->ed) sl->ed->prompt = sl->main_prompt;
+        picker_prompt_off(sl);
         (void)r;
         return 0;
     }
@@ -2115,14 +2133,12 @@ static int slash_dispatch(slash_state_t *sl, const char *s, engine_t *e) {
         return 0;
     }
     if (!strcmp(s, "/compaction")) {
-        if (sl->ed) {
-            /* the bold `compact> ` prompt, styled like the session's own */
-            static _Thread_local char pp[80];
-            snprintf(pp, sizeof pp, "%scompact> ", sl->d->st->bold);
-            sl->ed->prompt = pp;
-        }
+        /* the bold `compact> ` prompt, styled like the session's own */
+        static _Thread_local char pp[80];
+        snprintf(pp, sizeof pp, "%scompact> ", sl->d->st->bold);
+        picker_prompt_on(sl, pp);
         int r = slash_compaction(sl, e);
-        if (sl->ed) sl->ed->prompt = sl->main_prompt;
+        picker_prompt_off(sl);
         (void)r; /* whatever happened, the session continues */
         return 0;
     }
@@ -2218,6 +2234,9 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
         /* tab completes the slash commands on a sigil-led word, the
            trailing @-sigiled path word on anything else */
         ed.on_tab = complete_slash;
+        /* the empty-line placeholder (dim gray): gone with the first
+           typed byte, back on every cleared/submitted line */
+        editor_set_hint(&ed, placeholder);
     } else
         plain_init(&pr, in_fd);
     int last_ending = EXIT_OK; /* EOF before any input exits 0 */

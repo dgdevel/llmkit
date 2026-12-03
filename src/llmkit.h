@@ -967,12 +967,16 @@ typedef struct editor {
     struct linenoiseState ls; /* the live edit session, valid in editor_line */
     editor_tab_fn on_tab;
     void *tab_ctx;
+    const char *hint;   /* placeholder drawn right of the prompt while
+                           the buffer is empty (may carry escapes) */
 } editor_t;
 
 void editor_init(editor_t *ed, FILE *out, int in_fd, const char *prompt);
 void editor_free(editor_t *ed);
 int editor_line(editor_t *ed); /* ED_* */
 void editor_hist_push(editor_t *ed, const char *line);
+/* swap the placeholder (NULL = none); the next editor_line() draws it */
+void editor_set_hint(editor_t *ed, const char *hint);
 /* the on_tab hook's one helper: add one whole-line candidate */
 void editor_add_candidate(editor_candidates_t *c, const char *line);
 /* filesystem completion over the line's trailing @-sigiled word: the

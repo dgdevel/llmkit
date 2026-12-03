@@ -42,6 +42,25 @@ static void ed_complete_bridge(const char *line, linenoiseCompletions *lc) {
     if (ed && ed->on_tab) ed->on_tab(ed->tab_ctx, line, lc);
 }
 
+/* the placeholder, through linenoise's hints hook: drawn right of the
+   prompt while the buffer is empty, gone with the first typed byte.
+   The string may carry ANSI escapes - the hint width skips them (the
+   same rule the prompt follows), so the draw is the vendor's own. */
+static char *ed_hint_bridge(const char *line, int *color, int *bold) {
+    editor_t *ed = ed_active;
+    *color = -1;
+    *bold = 0;
+    if (!ed || !ed->hint || line[0]) return NULL;
+    const char *nc = getenv("NO_COLOR");
+    if (!(nc && *nc)) {
+        *color = 90; /* bright black: the muted gray of placeholders */
+        *bold = 2;   /* dim: the vendor emits SGR <bold>;<color> pairs */
+    }
+    return strdup(ed->hint);
+}
+
+void editor_set_hint(editor_t *ed, const char *hint) { ed->hint = hint; }
+
 void editor_add_candidate(editor_candidates_t *c, const char *line) {
     linenoiseAddCompletion(c, line);
 }
@@ -56,6 +75,8 @@ void editor_init(editor_t *ed, FILE *out, int in_fd, const char *prompt) {
     linenoiseHistorySetMaxLen(HIST_CAP);
     linenoiseSetMultiLine(1); /* long lines wrap across rows, not scroll */
     linenoiseSetCompletionCallback(ed_complete_bridge);
+    linenoiseSetHintsCallback(ed_hint_bridge);
+    linenoiseSetFreeHintsCallback(free); /* the bridge strdup's its hint */
     ed_active = ed;
     /* bracketed paste on for the session (linenoise parses the marked
        paste as one block, the display folds it): the mode is the
@@ -77,6 +98,11 @@ int editor_line(editor_t *ed) {
                            LNBUF_INIT, ed->prompt) == -1)
         return ED_EOF; /* not a terminal: the front-ends never get here */
     ed->ls.buflen_max = LNBUF_MAX; /* grow like the blocking API does */
+    /* the placeholder on the fresh line: editStart drew the prompt
+       alone, the hint rides the first refresh. tty only: a pipe has
+       no cursor to place, and the hint escapes would reach the byte
+       stream (the front-ends never arm one there) */
+    if (ed->hint && isatty(ed->in_fd)) linenoiseShow(&ed->ls);
 
     char *res = linenoiseEditMore;
     while (res == linenoiseEditMore) res = linenoiseEditFeed(&ed->ls);
@@ -114,6 +140,8 @@ int editor_line(editor_t *ed) {
 
 void editor_free(editor_t *ed) {
     linenoiseSetCompletionCallback(NULL);
+    linenoiseSetHintsCallback(NULL);
+    linenoiseSetFreeHintsCallback(NULL);
     if (ed_active == ed) ed_active = NULL;
     free(ed->lbuf);
     ed->lbuf = NULL;
