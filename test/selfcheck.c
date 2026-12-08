@@ -2089,6 +2089,7 @@ static void test_fr_enrich(void) {
     cJSON *trec = cJSON_Parse(tools);
     check(trec != NULL, "fr_enrich: tools record parses");
     engine_apply_config_record(e, trec);
+    cJSON_Delete(trec);
     check(engine_start(e) == 0, "fr_enrich: start ok");
     cap_reset(&cap);
     int rc = engine_run(e);
@@ -2119,7 +2120,7 @@ static void test_fr_enrich(void) {
                         "4: int v1 = 1;\n5: /* line 2 */"),
           "fr_enrich: second read is plain");
     engine_free(e);
-    cap_reset(&cap);
+    cap_destroy(&cap);
     free(r1);
     free(r2);
 }

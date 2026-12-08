@@ -335,16 +335,12 @@ char *builtin_tool_call_text(const char *name, const char *json_args) {
         cJSON_Delete(args);
         return NULL;
     }
-    cJSON *empty = NULL;
-    if (!args) {
-        empty = cJSON_CreateObject();
-        args = empty;
-    }
+    if (!args) args = cJSON_CreateObject();
     buf_t out;
     buf_init(&out);
     bool is_error = false;
     TOOL_FNS[ti](args, &out, &is_error);
-    cJSON_Delete(empty);
+    cJSON_Delete(args);
     char *text = NULL;
     if (!is_error) text = buf_steal(&out, NULL);
     buf_free(&out);
