@@ -791,7 +791,8 @@ static void proc_report(buf_t *out, proc_rec_t *p) {
     /* short output: head and tail overlap, so each line prints once */
     int skip = 0;
     if (p->nlines > (unsigned)BM_PROC_HEAD + (unsigned)BM_PROC_TAIL)
-        buf_append_str(out, "[...]\n");
+        buf_appendf(out, "[... %llu lines omitted ...]\n",
+                    p->nlines - BM_PROC_HEAD - BM_PROC_TAIL);
     else if (p->nhead + p->ntail > (int)p->nlines)
         skip = p->nhead + p->ntail - (int)p->nlines;
     for (int i = skip; i < p->ntail; i++) {

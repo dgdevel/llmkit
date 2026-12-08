@@ -209,7 +209,7 @@ First and last three output lines:
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
-[...]
+[... ${n} lines omitted ...]
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
@@ -226,7 +226,7 @@ Use process_status or process_wait.
 
 The `To repeat invocation use ... as cmdline.` line in the finished reply names the temp script: run it again through `sh '${path}'` (posix) or `powershell -File '${path}'` (windows) for the same invocation.
 
-`First and last three output lines` carries whatever the process printed so far: the first three lines, `[...]`, the last three. A process with six lines or fewer is quoted whole. Head and tail overlap there, so each line prints once and no `[...]` appears. Each line keeps only its timestamp: the stream a line belongs to is the file it lives in. A quoted line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows the quote:
+`First and last three output lines` carries whatever the process printed so far: the first three lines, `[... ${n} lines omitted ...]` (the number of unquoted lines between head and tail), the last three. A process with six lines or fewer is quoted whole. Head and tail overlap there, so each line prints once and no omitted-lines marker appears. Each line keeps only its timestamp: the stream a line belongs to is the file it lives in. A quoted line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows the quote:
 
 ```
 Output was cut at 150 characters, see full output file for full data

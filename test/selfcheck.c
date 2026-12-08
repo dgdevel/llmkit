@@ -3487,7 +3487,7 @@ static void test_builtin(void) {
               strstr(t, ": one\n") && strstr(t, ": two\n") &&
               strstr(t, "To repeat invocation use ") &&
               strstr(t, ".sh as cmdline.") &&
-              !strstr(t, "still running") && !strstr(t, "[...]") &&
+              !strstr(t, "still running") && !strstr(t, "lines omitted") &&
               !strstr(t, "Process output available"),
           "builtin: process_exec completed reply with stamped lines");
     free(t);
@@ -3501,7 +3501,7 @@ static void test_builtin(void) {
               !strstr(t, ".sh") &&
               strstr(t, "First and last three output lines:\n") &&
               strstr(t, ": 1\n") && strstr(t, ": 2\n") &&
-              strstr(t, ": 3\n") && strstr(t, "[...]\n") &&
+              strstr(t, ": 3\n") && strstr(t, "[... 6 lines omitted ...]\n") &&
               strstr(t, ": 10\n") && strstr(t, ": 11\n") &&
               strstr(t, ": 12\n") && !strstr(t, ": 4\n") &&
               !strstr(t, ": 5\n") && !strstr(t, ": 9\n") &&
@@ -3610,7 +3610,7 @@ static void test_builtin(void) {
     check(!ie && t && strstr(t, "Exit code: 0") &&
               strstr(t, ": a\n") && strstr(t, ": b\n") &&
               strstr(t, ": c\n") && strstr(t, ": d\n") &&
-              strstr(t, ": e\n") && !strstr(t, "[...]") &&
+              strstr(t, ": e\n") && !strstr(t, "lines omitted") &&
               !strstr(t, "Process output available"),
           "builtin: process_exec short output shows every line once");
     free(t);
