@@ -1202,13 +1202,33 @@ static long long block_find(const fline_t *fl, size_t nfl, long long line_number
     return -1;
 }
 
+/* every start line of the matching blocks (0-based); the caller counts
+   them to tell a unique match from an ambiguous one. hits is sized by
+   the caller, cap bounds the collection. returns the total count. */
+static size_t block_find_all(const fline_t *fl, size_t nfl, const fline_t *ol,
+                             size_t nol, bool collapse, long long *hits,
+                             size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; i + nol <= nfl; i++)
+        if (block_match(fl, (long long)i, nfl, ol, nol, collapse)) {
+            if (n < cap) hits[n] = (long long)i;
+            n++;
+        }
+    return n;
+}
+
 void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
     const char *olds = NULL, *news = NULL;
     long long line_number = 0;
     if (!(path = bm_need_path(args, "path", out)) ||
         !bm_need_str(args, "oldString", &olds, out) ||
-        !bm_need_str(args, "newString", &news, out) ||
+        !bm_need_str(args, "newString", &news, out)) {
+        free(path);
+        *is_error = true;
+        return;
+    }
+    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(args, "line_number")) &&
         !bm_need_int(args, "line_number", &line_number, out)) {
         free(path);
         *is_error = true;
@@ -1286,7 +1306,31 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         bool use_stripped = pass >= 2;
         const fline_t *cl = use_stripped ? ol + sk : ol;
         size_t cn = use_stripped ? sn : nol;
-        found = block_find(fl, nfl, line_number, cl, cn, pass % 2 == 1);
+        if (line_number > 0) {
+            found = block_find(fl, nfl, line_number, cl, cn, pass % 2 == 1);
+        } else {
+            /* no line_number: all matches of the pass, the first pass
+               with any hit wins and its match count decides */
+            long long hits[64];
+            size_t nhits = block_find_all(fl, nfl, cl, cn, pass % 2 == 1,
+                                          hits, 64);
+            if (nhits == 1) {
+                found = hits[0];
+            } else if (nhits > 1) {
+                free(fl);
+                free(ol);
+                free(nl);
+                buf_free(&b);
+                buf_clear(out);
+                buf_append_str(out, "oldString found at lines ");
+                for (size_t h = 0; h < nhits && h < 64; h++)
+                    buf_appendf(out, "%s%lld", h ? ", " : "", hits[h] + 1);
+                if (nhits > 64) buf_append_str(out, ", ...");
+                buf_appendf(out, " in %s: pass line_number", path);
+                *is_error = true;
+                goto done;
+            }
+        }
         if (found >= 0) mnl = cn;
     }
     if (found < 0) {

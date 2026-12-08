@@ -2819,6 +2819,38 @@ static void test_builtin(void) {
           "builtin: file_edit does not glue tokens apart");
     free(t);
 
+    /* line_number optional: a unique match is edited, a multiple match
+       lists the line numbers and changes nothing */
+    write_file("/tmp/llmkit-test-builtin/opt.txt", "one\ntwo\nthree\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
+                "\"oldString\":\"two\",\"newString\":\"TWO\"}", &ie);
+    check(!ie && t && strstr(t, "replaced line 2"),
+          "builtin: file_edit unique match without line_number");
+    free(t);
+    write_file("/tmp/llmkit-test-builtin/opt.txt",
+               "dup\ndup\nother\ndup\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
+                "\"oldString\":\"dup\",\"newString\":\"x\"}", &ie);
+    check(ie && t && strstr(t, "found at lines 1, 2, 4") &&
+              strstr(t, "pass line_number"),
+          "builtin: file_edit multiple matches list line numbers");
+    free(t);
+    {
+        char got[64];
+        slurp_file("/tmp/llmkit-test-builtin/opt.txt", got, sizeof got);
+        check(!strcmp(got, "dup\ndup\nother\ndup\n"),
+              "builtin: file_edit multiple matches leave the file alone");
+    }
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
+                "\"oldString\":\"dup\",\"newString\":\"x\",\"line_number\":4}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced line 4"),
+          "builtin: file_edit line_number picks among matches");
+    free(t);
+
     /* a literal match wins over a relaxed one even when the relaxed
        candidate sits closer to line_number */
     write_file("/tmp/llmkit-test-builtin/lit.txt", "foo  bar\nfoo bar\n");
