@@ -93,7 +93,9 @@ test/selfcheck: $(TEST) $(SRC) src/llmkit.h src/prompts.gen.h | check-ascii
 	@mkdir -p test
 	$(CC) $(CFLAGS) -o $@ $(TEST) $(SRC) $(LDLIBS)
 
-check: test/selfcheck
+# the suite spawns the real binary (`./llmkit builtin-mcp`): the self-check
+# depends on it, a bare `make check` from a clean tree must build it first
+check: llmkit test/selfcheck
 	./test/selfcheck
 
 # valgrind pass over the self-check suite (needs valgrind installed)
@@ -109,7 +111,7 @@ test/selfcheck-vg: $(TEST) $(SRC) src/llmkit.h src/prompts.gen.h | check-ascii
 	@mkdir -p test
 	$(CC) $(CFLAGS) -O1 -g -fno-omit-frame-pointer -o $@ $(TEST) $(SRC) $(LDLIBS)
 
-check-vg: test/selfcheck-vg
+check-vg: llmkit test/selfcheck-vg
 	$(VG) $(VGFLAGS) ./test/selfcheck-vg
 	@echo "valgrind clean (log: test/valgrind.log)"
 
