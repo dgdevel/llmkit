@@ -16,6 +16,8 @@ examples/
 |   |-- minimal.jsonl             proxy everything from one server
 |   |-- expose.jsonl              whitelist mode with renames
 |   `-- hide.jsonl                blacklist mode
+|-- plugin-audit/                 a --plugin conversation plugin in nodejs:
+|   `-- index.js                  audit log + tool-call policy (docs/plugins.md)
 `-- scripts/                      bash invocations of the commands
     |-- help-version.sh           llmkit help / llmkit version
     |-- runner-minimal.sh         llmkit runner < minimal.jsonl

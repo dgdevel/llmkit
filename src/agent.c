@@ -310,6 +310,25 @@ static void invoke_run(agent_state_t *a, const char *input,
     if (blk)
         cJSON_ReplaceItemInObjectCaseSensitive(blk, "text",
                                                cJSON_CreateString(input));
+    /* the inherited plugins' gate on the helper prompt: a veto fails the
+       invoke with the plugin's reason, the record never lands */
+    if (a->eng->plugins && plugins_any(a->eng->plugins)) {
+        buf_t why;
+        buf_init(&why);
+        int v = engine_plugin_resume(a->eng, "start", urec, &why);
+        if (v) {
+            memset(out, 0, sizeof *out);
+            out->ok = false;
+            out->err_code = strdup(EC_PLUGIN_STOP);
+            out->err_msg = strdup(why.data && why.len
+                                      ? why.data
+                                      : "helper prompt stopped by a plugin");
+            buf_free(&why);
+            cJSON_Delete(urec);
+            return;
+        }
+        buf_free(&why);
+    }
     tlist_ingest(&e->tr, urec);
     cJSON_Delete(urec);
 
@@ -535,16 +554,39 @@ static int agent_handle(void *ctx, const char *method, cJSON *params,
 int cmd_agent(int argc, char **argv) {
     signals_init();
     /* --vision: the engine-owned load_image tool rides the listing; the
-       one positional argument is the seed path */
+       one positional argument is the seed path. --plugin/--plugin-timeout/
+       --plugin-timeout-default: the session's plugins, forwarded by the
+       parent (repl_helper_build) so the helper inherits the safeguards */
     bool vision = false;
     const char *seed_path = NULL;
-    for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "--vision")) vision = true;
-        else if (!seed_path) seed_path = argv[i];
-        else seed_path = argv[i]; /* last one wins, like a typo guard */
+    char *plugin_cmds = NULL;
+    double plugin_timeout = 10.0;
+    bool plugin_deny = true;
+    {
+        /* extract the plugin flags in place; --vision and the seed path
+           survive the compaction untouched */
+        char err[256] = "";
+        int n = repl_plugin_extract(argc - 2, argv + 2, &plugin_cmds,
+                                    &plugin_timeout, &plugin_deny, err,
+                                    sizeof err);
+        if (n < 0) {
+            fprintf(stderr, "llmkit agent-as-tool: %s\n", err);
+            fprintf(stderr,
+                    "usage: llmkit agent-as-tool [--vision] "
+                    "[--plugin <command>]... <seed.jsonl>\n");
+            free(plugin_cmds);
+            return EXIT_OUT_OF_CHANNEL;
+        }
+        for (int i = 2; i < 2 + n; i++) {
+            if (!strcmp(argv[i], "--vision")) vision = true;
+            else seed_path = argv[i]; /* last one wins, typo guard */
+        }
     }
     if (!seed_path) {
-        fprintf(stderr, "usage: llmkit agent-as-tool [--vision] <seed.jsonl>\n");
+        fprintf(stderr,
+                "usage: llmkit agent-as-tool [--vision] "
+                "[--plugin <command>]... <seed.jsonl>\n");
+        free(plugin_cmds);
         return EXIT_OUT_OF_CHANNEL;
     }
     agent_state_t a;
@@ -563,14 +605,36 @@ int cmd_agent(int argc, char **argv) {
     if (!jsonl_read_file(seed_path, seed_on_line, &sc) || !sc.ok) {
         fprintf(stderr, "llmkit agent-as-tool: fatal seed error in %s\n",
                 seed_path);
+        free(plugin_cmds);
         return 1;
     }
     if (!a.eng->llm || !a.agent_cfg) {
         fprintf(stderr,
                 "llmkit agent-as-tool: seed requires llm and agent-as-tool "
                 "records\n");
+        free(plugin_cmds);
         return 1;
     }
+    /* the inherited plugins: spawned and initialized before serving, a
+       spawn failure is fatal (same contract as the repl's --plugin) */
+    if (plugin_cmds && *plugin_cmds) {
+        plugins_t *pl = plugins_new(plugin_timeout, plugin_deny);
+        char *save = NULL;
+        for (char *tok = strtok_r(plugin_cmds, "\x1f", &save); tok;
+             tok = strtok_r(NULL, "\x1f", &save))
+            plugins_add(pl, tok);
+        char perr[256] = "";
+        if (plugins_connect(pl, perr, sizeof perr)) {
+            fprintf(stderr, "llmkit agent-as-tool: %s\n", perr);
+            plugins_free(pl);
+            engine_free(a.eng);
+            cJSON_Delete(a.agent_cfg);
+            tlist_clear(&a.seed);
+            return EXIT_CONNECT_FAILED;
+        }
+        a.eng->plugins = pl; /* engine_free tears the children down */
+    }
+    free(plugin_cmds);
     /* options: retain_context, verbose */
     if (a.eng->options) {
         const cJSON *rc =

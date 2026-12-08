@@ -34,6 +34,7 @@ This document gives context and instructions for agents that work on the `llmkit
       (plain bytes on pipes, colors honor NO_COLOR).
     - `editor.c` + `vendor/linenoise/`: interactive line editing behind the repl (`@` path completion, tab hooks for the model picker).
     - `platform.c`, `sse.c`, `buf.c`, `jsonl.c`: platform tty and pipes, SSE parsing, buffers, JSON Lines.
+    - `plugins.c`: the `--plugin` stdio json-rpc conversation plugins (`llmkit/*` events, veto on prompts/tool calls/tool results). See `docs/plugins.md`.
     - `prompts/`: system and tool prompts. `tools/gen-prompts.sh` bundles them into the binary at build time.
     - `vendor/regex/`: vendored regex for Windows (MinGW) builds.
 - `docs/`: record, builtin tool, ceiling, and release documentation. The design and requirements specs live at the `docs-archive` git tag.

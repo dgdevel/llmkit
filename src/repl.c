@@ -799,7 +799,9 @@ static void helper_fail(engine_t *e, const char *what) {
 
 int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
                       const cJSON *base_tools, const char *exe_path,
-                      bool verbose, engine_t *e, char *seed_path,
+                      bool verbose, const char *plugin_cmds,
+                      double plugin_timeout, bool plugin_deny,
+                      engine_t *e, char *seed_path,
                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
                       cJSON **srv_out) {
     *srv_out = NULL;
@@ -873,12 +875,38 @@ int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
     fclose(seed);
 
     /* the proxy config: one server exposing the subagent, one expose
-       renaming its tool `helper(prompt)` */
+       renaming its tool `helper(prompt)`. the session's plugins ride
+       the subagent's own command line: the helper inherits the
+       safeguards (same flags, same semantics) */
     buf_t cl;
     buf_init(&cl);
     call_shell_quote(&cl, exe_path);
     buf_append_str(&cl, " agent-as-tool ");
     call_shell_quote(&cl, seed_path);
+    if (plugin_cmds && *plugin_cmds) {
+        /* the joined commands split on the unit separator: each becomes
+           its own --plugin flag on the subagent's command line */
+        const char *p = plugin_cmds;
+        while (*p) {
+            const char *q = strchr(p, '\x1f');
+            size_t len = q ? (size_t)(q - p) : strlen(p);
+            if (len) {
+                buf_append_str(&cl, " --plugin ");
+                buf_t one;
+                buf_init(&one);
+                buf_append(&one, p, len);
+                buf_append_byte(&one, '\0');
+                call_shell_quote(&cl, one.data);
+                buf_free(&one);
+            }
+            p = q ? q + 1 : p + len;
+        }
+        char num[64];
+        snprintf(num, sizeof num, " --plugin-timeout %.17g", plugin_timeout);
+        buf_append_str(&cl, num);
+        buf_append_str(&cl, plugin_deny ? " --plugin-timeout-default deny"
+                                        : " --plugin-timeout-default allow");
+    }
     cJSON *tools = cJSON_CreateObject();
     cJSON_AddStringToObject(tools, "type", "tools");
     cJSON *arr = cJSON_AddArrayToObject(tools, "tools");
@@ -1046,6 +1074,8 @@ typedef struct slash_state {
                                  inherit the session's */
     cJSON **pending_images;   /* owned image blocks, argv order */
     size_t npending, cappending;
+    bool new_marker; /* /new ran: the next user record's plugin event
+                        reports source "new" (consumed by the submit) */
 } slash_state_t;
 
 /* the session's command catalogue: one table for /help, the unknown-
@@ -1433,6 +1463,8 @@ static int helper_rebuild(slash_state_t *sl, engine_t *e) {
     cJSON *helper_srv = NULL;
     int rc = repl_helper_build(&hc, prompt_system_prompts_helper,
                                e->tools_cfg, sl->exe_path, sl->o->full_tools,
+                               sl->o->plugin_cmds, sl->o->plugin_timeout,
+                               sl->o->plugin_deny_default,
                                e, (char *)sl->seed_path,
                                strlen(sl->seed_path) + 1,
                                (char *)sl->cfg_path,
@@ -1865,6 +1897,7 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
     }
     dspy_ensure_nl(d);
     dspy_write_str(d, "new conversation\n");
+    sl->new_marker = true; /* the next prompt reports source "new" */
     return 0;
 }
 
@@ -2410,6 +2443,8 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
         cJSON *helper_srv = NULL;
         rc = repl_helper_build(&hc, prompt_system_prompts_helper,
                                e->tools_cfg, exe_path, o->full_tools,
+                               o->plugin_cmds, o->plugin_timeout,
+                               o->plugin_deny_default,
                                e, helper_seed, sizeof helper_seed,
                                helper_cfg, sizeof helper_cfg, &helper_srv);
         if (rc) goto done;
@@ -2442,6 +2477,28 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
                      "cannot open the conversation store '%s'", o->store);
             engine_emit_record(e, rec_error(EC_IO_ERROR, msg, true));
             rc = EXIT_IO_ERROR;
+            goto done;
+        }
+    }
+    /* the conversation plugins: spawned and initialized before the first
+       prompt. the engine owns the pointer from here (engine_free tears
+       the children down with the session) */
+    if (o->plugin_cmds && *o->plugin_cmds) {
+        plugins_t *pl = plugins_new(o->plugin_timeout, o->plugin_deny_default);
+        /* work on a copy: strtok would cut NULs into the const string,
+           and the /helper-model rebuild re-reads it later */
+        char *cmds = strdup(o->plugin_cmds);
+        char *save = NULL;
+        for (char *tok = strtok_r(cmds, "\x1f", &save); tok;
+             tok = strtok_r(NULL, "\x1f", &save))
+            plugins_add(pl, tok);
+        free(cmds);
+        e->plugins = pl;
+        char perr[256] = "";
+        if (plugins_connect(pl, perr, sizeof perr)) {
+            engine_emit_record(
+                e, rec_error(EC_CONNECT_FAILED, perr, true));
+            rc = EXIT_CONNECT_FAILED;
             goto done;
         }
     }
@@ -2515,6 +2572,11 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
 
         if (!tty) render_user_block(&sink, line.data);
 
+        /* the plugins' verdict on this prompt, filled below the record
+           build: a non-empty reason stops the turn before it starts */
+        bool plugin_stopped = false;
+        char plugin_msg[512] = "";
+
         /* the @ sigil is prompt-side only: a word-initial @ before a
            path drops from the record - the model reads the bare path.
            History keeps the typed form (recall shows what was typed),
@@ -2568,6 +2630,23 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
                 goto done;
             }
             store_persist(&sink, user); /* the store's turn opener */
+            /* the plugins' gate on the prompt: a non-empty verdict stops
+               the turn before it starts - the reason shows, the record
+               still lands in the transcript (the store kept it) */
+            if (e->plugins && plugins_any(e->plugins)) {
+                buf_t why;
+                buf_init(&why);
+                int v = engine_plugin_resume(
+                    e, sl.new_marker ? "new" : "start", user, &why);
+                if (v) {
+                    plugin_stopped = true;
+                    snprintf(plugin_msg, sizeof plugin_msg, "%.436s",
+                             why.data && why.len ? why.data
+                                                 : "stopped by a plugin");
+                }
+                buf_free(&why);
+                sl.new_marker = false;
+            }
             tlist_ingest(&e->tr, user);
             /* the transcript duplicated the blocks; user owns the pending
                blocks now - clear the list without freeing */
@@ -2581,8 +2660,17 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
            line now (the editor enters and leaves it), so ctrl-c raises
            the stop signal on both platforms - no byte queues behind it */
         timing_reset(&sink);
-        rc = engine_start(e);
-        if (rc == 0) rc = engine_run(e);
+        if (plugin_stopped) {
+            /* the plugin's veto: the record landed, no turn runs - the
+               error line carries the reason to the user, the session
+               continues with a fresh prompt */
+            rc = EXIT_OK;
+            engine_emit_record(
+                e, rec_error(EC_PLUGIN_STOP, plugin_msg, false));
+        } else {
+            rc = engine_start(e);
+            if (rc == 0) rc = engine_run(e);
+        }
         preview_close(&sink); /* a frame the record never closed */
         preview_edit_close(&sink); /* a split the record never drew */
         render_stats_exit(&sink, rc); /* every end of the request */
@@ -2657,6 +2745,9 @@ static void repl_usage(FILE *out) {
           "                [--header <name=value>]...\n"
           "                [--mcp-proxy <config>]... "
           "[--terminal-tool <name.tool>]... [--vision]\n"
+          "                [--plugin <command>]... "
+          "[--plugin-timeout <sec>] "
+          "[--plugin-timeout-default allow|deny]\n"
           "                [--bell] [--end-turn-command <command>]\n",
           out);
 }
@@ -2668,21 +2759,36 @@ int cmd_repl(int argc, char **argv) {
     char err[256] = "";
     bool bell = false;
     const char *endcmd = NULL;
-    int n = repl_endturn_extract(argc - 2, argv + 2, &bell, &endcmd,
-                                 err, sizeof err);
+    char *plugin_cmds = NULL;
+    double plugin_timeout = 10.0;
+    bool plugin_deny = true;
+    int n = repl_plugin_extract(argc - 2, argv + 2, &plugin_cmds,
+                                &plugin_timeout, &plugin_deny, err,
+                                sizeof err);
+    if (n >= 0) {
+        int t = repl_endturn_extract(n, argv + 2, &bell, &endcmd, err,
+                                     sizeof err);
+        if (t < 0) n = -1;
+        else n = t;
+    }
     if (n < 0 ||
         call_parse_ex(n, argv + 2, &c, err, sizeof err, false) != 0) {
         fprintf(stderr, "llmkit repl: %s\n", err);
         repl_usage(stderr);
+        free(plugin_cmds);
         return EXIT_OUT_OF_CHANNEL;
     }
     char exe[4096];
     self_exe(exe, sizeof exe, argv ? argv[0] : NULL);
     repl_opts_t o = { .default_prompt = prompt_system_prompts_repl,
                       .end_turn_bell = bell,
-                      .end_turn_command = endcmd };
+                      .end_turn_command = endcmd,
+                      .plugin_cmds = plugin_cmds,
+                      .plugin_timeout = plugin_timeout,
+                      .plugin_deny_default = plugin_deny };
     int rc = repl_run_ex(&c, &o, STDIN_FILENO, stdout, exe, NULL);
     call_cfg_free(&c);
+    free(plugin_cmds);
     return rc;
 }
 
@@ -2856,6 +2962,94 @@ int repl_helperopts_extract(int argc, char **argv, const char **model,
     return n;
 }
 
+/* pull --plugin <cmd> (repeatable), --plugin-timeout <sec> and
+   --plugin-timeout-default <allow|deny> out of the repl/agent flag
+   range, in place. the commands join into one '|'-separated string
+   (a '|' inside a command line would split wrong - plugin commands
+   are shell command lines, '|' pipes are legal; so the join uses the
+   unit separator \x1f instead). returns the compacted count, or -1
+   with err filled */
+int repl_plugin_extract(int argc, char **argv, char **cmds_out,
+                        double *timeout_out, bool *deny_out, char *err,
+                        size_t errsz) {
+    int n = 0;
+    buf_t joined;
+    buf_init(&joined);
+    *cmds_out = NULL;
+    *timeout_out = 10.0;
+    *deny_out = true;
+    bool to_seen = false, def_seen = false;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--plugin")) {
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for --plugin");
+                buf_free(&joined);
+                return -1;
+            }
+            if (joined.len) buf_append_byte(&joined, '\x1f');
+            buf_append_str(&joined, argv[i + 1]);
+            i++;
+            continue;
+        }
+        if (!strcmp(argv[i], "--plugin-timeout")) {
+            if (to_seen) {
+                snprintf(err, errsz, "--plugin-timeout given twice");
+                buf_free(&joined);
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for --plugin-timeout");
+                buf_free(&joined);
+                return -1;
+            }
+            char *end = NULL;
+            double v = strtod(argv[i + 1], &end);
+            if (!end || *end || v < 0) {
+                snprintf(err, errsz, "bad --plugin-timeout value '%s'",
+                         argv[i + 1]);
+                buf_free(&joined);
+                return -1;
+            }
+            *timeout_out = v;
+            to_seen = true;
+            i++;
+            continue;
+        }
+        if (!strcmp(argv[i], "--plugin-timeout-default")) {
+            if (def_seen) {
+                snprintf(err, errsz,
+                         "--plugin-timeout-default given twice");
+                buf_free(&joined);
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz,
+                         "missing value for --plugin-timeout-default");
+                buf_free(&joined);
+                return -1;
+            }
+            if (!strcmp(argv[i + 1], "allow"))
+                *deny_out = false;
+            else if (!strcmp(argv[i + 1], "deny"))
+                *deny_out = true;
+            else {
+                snprintf(err, errsz,
+                         "bad --plugin-timeout-default value '%s' "
+                         "(allow|deny)",
+                         argv[i + 1]);
+                buf_free(&joined);
+                return -1;
+            }
+            def_seen = true;
+            i++;
+            continue;
+        }
+        argv[n++] = argv[i];
+    }
+    *cmds_out = joined.data; /* NULL-equivalent when nothing joined */
+    return n;
+}
+
 static void agent_usage(FILE *out) {
     fputs("usage: llmkit agent (--anthropic|--openai|--openai-responses) "
           "<api_base>\n"
@@ -2871,7 +3065,10 @@ static void agent_usage(FILE *out) {
           "                [--helper-model <name>] "
           "[--helper-reasoning-effort <value>]\n"
           "                [--no-deepwiki] [--read-only] [--vision] [--bell]\n"
-          "                [--end-turn-command <command>]\n",
+          "                [--plugin <command>]... "
+          "[--plugin-timeout <sec>]\n"
+          "                [--plugin-timeout-default allow|deny] "
+          "[--end-turn-command <command>]\n",
           out);
 }
 
@@ -2884,10 +3081,20 @@ int cmd_agent_repl(int argc, char **argv) {
     const char *store = NULL;
     const char *endcmd = NULL;
     const char *helper_model = NULL, *helper_effort = NULL;
+    char *plugin_cmds = NULL;
+    double plugin_timeout = 10.0;
+    bool plugin_deny = true;
     bool bell = false;
     call_cfg_t c;
     int n = repl_store_extract(argc - 2, argv + 2, &store, err, sizeof err);
     if (n >= 0) {
+        int g = repl_plugin_extract(n, argv + 2, &plugin_cmds,
+                                    &plugin_timeout, &plugin_deny, err,
+                                    sizeof err);
+        if (g < 0)
+            n = -1;
+        else {
+        n = g;
         int h = repl_nohelper_extract(n, argv + 2, err, sizeof err);
         if (h < 0)
             n = -1;
@@ -2959,10 +3166,14 @@ int cmd_agent_repl(int argc, char **argv) {
                                       .read_only = r == 1,
                                       /* the turn-end signal flags */
                                       .end_turn_bell = bell,
-                                      .end_turn_command = endcmd };
+                                      .end_turn_command = endcmd,
+                                      .plugin_cmds = plugin_cmds,
+                                      .plugin_timeout = plugin_timeout,
+                                      .plugin_deny_default = plugin_deny };
                     int rc = repl_run_ex(&c, &o, STDIN_FILENO, stdout, exe,
                                          NULL);
                     call_cfg_free(&c);
+                    free(plugin_cmds);
                     return rc;
                 }
             }
@@ -2971,7 +3182,9 @@ int cmd_agent_repl(int argc, char **argv) {
     }
     }
     }
-}
+    }
+    }
+free(plugin_cmds);
 fprintf(stderr, "llmkit agent: %s\n", err);
     agent_usage(stderr);
     return EXIT_OUT_OF_CHANNEL;

@@ -74,6 +74,7 @@ typedef struct engine engine_t;
 #define EC_MAX_ROUNDS       "max_tool_rounds_exceeded"
 #define EC_IO_ERROR         "io_error"
 #define EC_INTERRUPTED      "interrupted"
+#define EC_PLUGIN_STOP      "plugin_stop"
 
 int exit_code_of(const char *error_code);
 
@@ -630,6 +631,10 @@ struct engine {
     /* seams for tests */
     tool_exec_fn tool_exec;
     wire_t *(*wire_factory)(struct engine *e);
+
+    /* conversation plugins (plugins.c), NULL = none: every plugin hook
+       is a no-op then. owned externally (repl builds and frees it) */
+    struct plugins *plugins;
 };
 
 /* engine.c */
@@ -644,6 +649,12 @@ void engine_apply_config_record(engine_t *e, cJSON *tree); /* llm/options/system
 /* the engine-owned load_image tool (the --vision flag): on = one listing
    entry (srv NULL) + the run_tool intercept; survives listing rebuilds */
 void engine_set_vision(engine_t *e, bool on);
+/* the plugins' conversationResume gate (plugins.c): asks every plugin
+   on one user record entering the conversation. 0 = go on, 1 = stop
+   (msg holds the user-facing reason). source: "start"|"new"|"steer".
+   no plugins = 0 */
+int engine_plugin_resume(engine_t *e, const char *source,
+                         const cJSON *record, buf_t *msg);
 int engine_input_record(engine_t *e, cJSON *tree); /* reading-state dispatch:
                                                       0 ok, 1 start now, 2 fatal(rec emitted) */
 int engine_start(engine_t *e); /* validate + connect; 0 ok, exit code on fatal */
@@ -752,6 +763,49 @@ void mcp_kill_all(mcp_servers_t *m);
    carry the stale one; the tools record stays whole, the next
    mcp_reconcile respawns them at the new cwd */
 void mcp_drop_stdio(mcp_servers_t *m);
+
+/* ================= plugins.c ================= */
+/* stdio json-rpc plugins (--plugin): conversation safeguards. a plugin
+   is an mcp-shaped child (initialize handshake, no tools/list) that
+   receives `llmkit/`-prefixed events; its reply text decides - empty =
+   pass, non-empty = deny/stop. the engine evaluates plugins in command
+   line order; the first non-empty verdict short-circuits. */
+
+#define PLUGIN_RESULT_CAP (64u * 1024u)
+
+typedef struct plugin {
+    char *cmd;   /* the --plugin command line */
+    spawn_t sp;
+    queue_t *q;  /* parsed responses (cJSON trees) from the reader */
+    bool dead;   /* EOF/write failure: no further round trips */
+    bool have_reader;
+    int next_id;
+    double timeout; /* copy of the owner's --plugin-timeout */
+} plugin_t;
+
+typedef struct plugins {
+    plugin_t *v;
+    size_t n, cap;
+    double timeout;    /* --plugin-timeout per round trip; 0 = forever */
+    bool deny_default; /* --plugin-timeout-default deny */
+} plugins_t;
+
+plugins_t *plugins_new(double timeout, bool deny_default);
+void plugins_free(plugins_t *pl);
+/* append one --plugin command; the child spawns at plugins_connect */
+void plugins_add(plugins_t *pl, const char *cmd);
+/* spawn + initialize every plugin; 0 ok, 1 failed (err filled) */
+int plugins_connect(plugins_t *pl, char *err, size_t errsz);
+/* fire-and-forget event to every live plugin */
+void plugins_notify(plugins_t *pl, const char *method, cJSON *params /* taken */);
+/* request event: every plugin in order until one denies. 0 = pass,
+   1 = denied (text_out holds the reason), 2 = stopped (conversationResume
+   veto: text_out holds the user-facing message) */
+int plugins_request(plugins_t *pl, const char *method,
+                    cJSON *params /* taken */, buf_t *text_out);
+/* convenience for tests and the engine: true when at least one plugin
+   is connected and alive */
+bool plugins_any(const plugins_t *pl);
 
 /* json-rpc stdio server loop (agent-as-tool + mcp-proxy) */
 typedef struct rpc_handler {
@@ -1062,6 +1116,11 @@ typedef struct repl_opts {
     bool helper_tool;           /* agent: attach the `helper` subagent -
                                    this same agent as one tool (the
                                    subagent's copy lacks it) */
+    const char *plugin_cmds;    /* --plugin commands, '|'-joined in
+                                   command line order; NULL/empty = none */
+    double plugin_timeout;      /* --plugin-timeout per round trip; 0 =
+                                   forever; also bounds the handshake */
+    bool plugin_deny_default;   /* --plugin-timeout-default deny */
     const char *helper_model;   /* agent --helper-model: the helper's
                                    own model, NULL = inherit the
                                    session's */
@@ -1119,6 +1178,14 @@ int repl_readonly_extract(int argc, char **argv, char *err, size_t errsz);
    in place; returns the compacted flag count, or -1 with err filled */
 int repl_endturn_extract(int argc, char **argv, bool *bell_out,
                          const char **cmd_out, char *err, size_t errsz);
+/* pull --plugin <cmd> (repeatable; commands collected into *cmds_out
+   as a '|'-joined malloc'd string), --plugin-timeout <sec> and
+   --plugin-timeout-default <allow|deny> out of the repl/agent flag
+   range, in place; returns the compacted count, or -1 with err filled.
+   *cmds_out is NULL when no --plugin was seen */
+int repl_plugin_extract(int argc, char **argv, char **cmds_out,
+                        double *timeout_out, bool *deny_out, char *err,
+                        size_t errsz);
 /* build the helper's two config files (a jsonl seed for agent-as-tool,
    a jsonl mcp-proxy config renaming its `invoke` to `helper`) plus the
    helper server entry for the session's tools record; the seed carries
@@ -1129,7 +1196,10 @@ int repl_endturn_extract(int argc, char **argv, bool *bell_out,
    error rendered through e */
 int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
                       const cJSON *base_tools, const char *exe_path,
-                      bool verbose, engine_t *e, char *seed_path,
+                      bool verbose,
+                      const char *plugin_cmds /* joined '\x1f', NULL=none */,
+                      double plugin_timeout, bool plugin_deny,
+                      engine_t *e, char *seed_path,
                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
                       cJSON **srv_out);
 /* wipe the helper's temp files (safe when never built) */

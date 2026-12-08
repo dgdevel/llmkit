@@ -7,6 +7,27 @@
 #include <string.h>
 #include <unistd.h>
 
+/* ---- conversation plugin hooks (plugins.c; NULL plugins = no-op) ---- */
+
+static bool plugins_live(const engine_t *e) {
+    return e && e->plugins && plugins_any(e->plugins);
+}
+
+/* conversationResume: every user record entering the transcript asks
+   the plugins first. 0 = go on, 1 = stop (msg holds the user-facing
+   reason). source: "start" (fresh boot), "new" (after /new), "steer"
+   (mid-turn steering) */
+int engine_plugin_resume(engine_t *e, const char *source,
+                         const cJSON *record, buf_t *msg) {
+    if (!plugins_live(e)) return 0;
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "source", source);
+    cJSON_AddBoolToObject(params, "resumed", e->ever_flushed);
+    cJSON_AddItemToObject(params, "record", cJSON_Duplicate(record, 1));
+    return plugins_request(e->plugins, "llmkit/conversationResume", params,
+                           msg);
+}
+
 /* ================= blkemit ================= */
 
 void blk_init(blkemit_t *b) {
@@ -63,6 +84,13 @@ void blk_stop(blkemit_t *b) {
     } else {
         rec = rec_text(blk_type_name(b->open_kind),
                        b->text.data ? b->text.data : "", false);
+        /* the completed response block, reported to the plugins (display
+           tier: a notification, thinking blocks stay private) */
+        if (plugins_live(b->e) && b->text.data && b->text.len) {
+            cJSON *params = cJSON_CreateObject();
+            cJSON_AddStringToObject(params, "text", b->text.data);
+            plugins_notify(b->e->plugins, "llmkit/agentResponse", params);
+        }
     }
     b->pending_final = rec;
     b->have_open = false;
@@ -150,6 +178,7 @@ void engine_free(engine_t *e) {
     free(e->pending);
     free(e->terminal_id);
     cJSON_Delete(e->vision_pending_user);
+    plugins_free(e->plugins);
     if (e->inq && !e->inq_shared)
         queue_free(e->inq); /* shared: the stdin reader may still push;
                                leaking at exit beats freeing under it
@@ -447,6 +476,28 @@ static int apply_steering(engine_t *e) {
         } else if (k == R_LLM || k == R_OPTIONS || k == R_SYSTEM) {
             engine_apply_config_record(e, tree);
         } else {
+            /* a steering user record meets the plugins' resume gate: a
+               veto drops the record (and the whole steering batch) */
+            if (k == R_USER && plugins_live(e)) {
+                buf_t why;
+                buf_init(&why);
+                int v = engine_plugin_resume(e, "steer", tree, &why);
+                if (v) {
+                    char msg[512];
+                    snprintf(msg, sizeof msg, "%.436s",
+                             why.data && why.len
+                                 ? why.data
+                                 : "steering stopped by a plugin");
+                    engine_emit_error(e, EC_PLUGIN_STOP, msg, false);
+                    buf_free(&why);
+                    cJSON_Delete(tree);
+                    for (size_t j = i + 1; j < e->npending; j++)
+                        cJSON_Delete(e->pending[j]);
+                    e->npending = 0;
+                    return 0;
+                }
+                buf_free(&why);
+            }
             tlist_ingest(&e->tr, tree);
         }
         cJSON_Delete(tree);
@@ -567,6 +618,8 @@ int wire_http_verdict(int rc, http_req_t *req, blkemit_t *be, bool failed,
     return 0;
 }
 
+static void synth_tool_response(engine_t *e, trec_t *r, const char *msg);
+
 /* the engine-owned load_image (the --vision flag): the image block lands
    in the transcript as the next user record; the tool's own answer is a
    short text line. err/is_error carry a bad invocation */
@@ -606,6 +659,31 @@ static void run_tool(engine_t *e, trec_t *r) {
     char err[512] = "";
     e->usage = (mcp_usage_t){0};
     int rc = 0;
+    /* the plugins' gate on the tool call itself: a non-empty verdict
+       denies it - the tool never runs, the model reads the reason */
+    if (plugins_live(e)) {
+        buf_t why;
+        buf_init(&why);
+        cJSON *params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "id", r->id ? r->id : "");
+        cJSON_AddStringToObject(params, "name", r->tool ? r->tool : "");
+        cJSON_AddItemToObject(params, "arguments",
+                              r->args ? cJSON_Duplicate(r->args, 1)
+                                      : cJSON_CreateObject());
+        int v = plugins_request(e->plugins, "llmkit/toolCall", params, &why);
+        if (v) {
+            char msg[512];
+            snprintf(msg, sizeof msg, "tool %.200s denied: %.256s",
+                     r->tool ? r->tool : "?",
+                     why.data ? why.data : "denied by a plugin");
+            synth_tool_response(e, r, msg);
+            engine_emit_error(e, EC_TOOL_FAILED, msg, false);
+            buf_free(&why);
+            buf_free(&text);
+            return;
+        }
+        buf_free(&why);
+    }
     if (e->vision_tool && r->tool && !strcmp(r->tool, "load_image")) {
         rc = vision_load_image(e, r->args, &text, &is_err, err, sizeof err);
     } else if (e->tool_exec) {
@@ -632,8 +710,53 @@ static void run_tool(engine_t *e, trec_t *r) {
         engine_emit_error(e, EC_TOOL_FAILED, err[0] ? err : "tool failed",
                           false);
     } else {
+        /* the plugins' gate on the tool result before it reaches the
+           transcript (and the model): a non-empty verdict discards the
+           real result, the model reads the denial instead */
+        const char *result_text = text.data ? text.data : "";
+        if (plugins_live(e) && !is_err) {
+            buf_t why;
+            buf_init(&why);
+            cJSON *params = cJSON_CreateObject();
+            cJSON_AddStringToObject(params, "id", r->id ? r->id : "");
+            cJSON_AddStringToObject(params, "name", r->tool ? r->tool : "");
+            cJSON_AddItemToObject(params, "arguments",
+                                  r->args ? cJSON_Duplicate(r->args, 1)
+                                          : cJSON_CreateObject());
+            size_t rlen = strlen(result_text);
+            bool trunc = rlen > PLUGIN_RESULT_CAP;
+            cJSON_AddStringToObject(params, "result",
+                                    trunc ? "" : result_text);
+            if (trunc) {
+                buf_t head;
+                buf_init(&head);
+                buf_append(&head, result_text, PLUGIN_RESULT_CAP);
+                buf_append_byte(&head, '\0');
+                cJSON_ReplaceItemInObjectCaseSensitive(
+                    params, "result", cJSON_CreateString(head.data));
+                buf_free(&head);
+            }
+            cJSON_AddBoolToObject(params, "isError", false);
+            cJSON_AddBoolToObject(params, "truncated", trunc);
+            int v = plugins_request(e->plugins, "llmkit/toolCallResult",
+                                    params, &why);
+            if (v) {
+                char msg[512];
+                snprintf(msg, sizeof msg, "tool %.200s denied: %.256s",
+                         r->tool ? r->tool : "?",
+                         why.data ? why.data : "denied by a plugin");
+                cJSON *denied = rec_tool_response(r->id, msg, true);
+                if (e->usage.have)
+                    rec_attach_usage(denied, e->usage.in, e->usage.out);
+                engine_emit_record(e, denied);
+                engine_emit_error(e, EC_TOOL_FAILED, msg, false);
+                free(why.data);
+                goto tool_result_done;
+            }
+            free(why.data);
+        }
         cJSON *rec =
-            rec_tool_response(r->id, text.data ? text.data : "", is_err);
+            rec_tool_response(r->id, result_text, is_err);
         /* helper-reported usage rides the ok-branch record (design) */
         if (e->usage.have) rec_attach_usage(rec, e->usage.in, e->usage.out);
         engine_emit_record(e, rec);
@@ -641,6 +764,7 @@ static void run_tool(engine_t *e, trec_t *r) {
             engine_emit_error(e, EC_TOOL_FAILED,
                               text.data ? text.data : "tool failed", false);
     }
+tool_result_done: /* early deny path above lands here (vision below) */
     /* load_image: the image block follows the tool_response as its own
        user record (transcript + sink; the wire groups it as G_USER) */
     if (e->vision_pending_user) {
@@ -770,7 +894,36 @@ static bool llm_error_retryable(const cJSON *rec, double *retry_after) {
                     !strcmp(code, EC_API_ERROR));
 }
 
+/* the conversationStop event: fires at every engine_run ending, the
+   same moments --end-turn-command observes. reason mirrors the exit
+   code families */
+static const char *plugin_stop_reason(int rc) {
+    switch (rc) {
+    case EXIT_OK: return "completed";
+    case EXIT_INTERRUPTED: return "interrupted";
+    case EXIT_MAX_TOOL_ROUNDS: return "max_rounds";
+    case EXIT_TERMINAL_TOOL: return "terminal";
+    default: return "error";
+    }
+}
+
+static void plugin_conversation_stop(engine_t *e, int rc) {
+    if (!plugins_live(e)) return;
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "reason", plugin_stop_reason(rc));
+    cJSON_AddNumberToObject(params, "exit_code", rc);
+    plugins_notify(e->plugins, "llmkit/conversationStop", params);
+}
+
+static int engine_run_inner(engine_t *e);
+
 int engine_run(engine_t *e) {
+    int rc = engine_run_inner(e);
+    plugin_conversation_stop(e, rc);
+    return rc;
+}
+
+static int engine_run_inner(engine_t *e) {
     long turns = 0;
     long retries = 0; /* consecutive retried llm calls; reset on success */
     for (;;) {

@@ -1,0 +1,12 @@
+{
+  "name": "llmkit-plugin-audit",
+  "version": "1.0.0",
+  "description": "llmkit conversation plugin example: audit log + tool-call policy",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": ["llmkit", "mcp", "plugin"],
+  "license": "MIT"
+}

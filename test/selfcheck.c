@@ -4581,6 +4581,84 @@ static void agent_stream_case(const char *mode, const char *label,
     spawn_kill(&sp);
 }
 
+/* the inherited plugin's resume veto on the helper prompt: the invoke
+   fails with the plugin's reason, no llm call happens */
+static const char *FAKE_PLUGIN_PY; /* defined in the plugins section */
+
+static void test_agent_tool_plugin_veto(void) {
+    write_file("/tmp/llmkit-test-fake-plugin.py", FAKE_PLUGIN_PY);
+    char plog[] = "/tmp/llmkit-test-agent-plugin-veto.log";
+    unlink(plog);
+    /* no endpoint needed: the veto fires before any llm call */
+    char seed[512];
+    snprintf(seed, sizeof seed,
+             "{\"type\":\"header\",\"version\":1}\n"
+             "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+             "\"api_base\":\"http://127.0.0.1:1/v1\",\"model\":\"m\","
+             "\"inference_options\":{\"stream\":false}}\n"
+             "{\"type\":\"agent-as-tool\",\"tool_description\":\"the agent\","
+             "\"input_description\":\"the input\"}\n"
+             "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":"
+             "\"seed\"}]}\n");
+    write_file("/tmp/llmkit-test-agent-veto-seed.jsonl", seed);
+
+    char pcmd[256];
+    snprintf(pcmd, sizeof pcmd,
+             "python3 /tmp/llmkit-test-fake-plugin.py %s "
+             "deny:conversationResume:helper-blocked",
+             plog);
+    int in_pipe[2], out_pipe[2];
+    if (pipe(in_pipe) || pipe(out_pipe)) {
+        check(false, "agent veto pipes");
+        return;
+    }
+    pid_t pid = fork();
+    check(pid >= 0, "agent veto fork");
+    if (pid == 0) {
+        dup2(in_pipe[0], 0);
+        dup2(out_pipe[1], 1);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        int rc = cmd_agent(5, (char *[]){"llmkit", "agent-as-tool",
+                                         "--plugin", pcmd,
+                                         "/tmp/llmkit-test-agent-veto-seed.jsonl"});
+        _exit(rc == 0 ? 0 : 1);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    FILE *to = fdopen(in_pipe[1], "w");
+    FILE *from = fdopen(out_pipe[0], "r");
+    char line[4096];
+
+    fprintf(to, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                "\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n");
+    fflush(to);
+    check(fgets(line, sizeof line, from) != NULL &&
+              strstr(line, "llmkit-agent-as-tool") != NULL,
+          "agent veto: initialize reply");
+
+    fprintf(to, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"invoke\",\"arguments\":"
+                "{\"input\":\"do it\"}}}\n");
+    fflush(to);
+    check(fgets(line, sizeof line, from) != NULL &&
+              strstr(line, "plugin_stop") != NULL &&
+              strstr(line, "helper-blocked") != NULL &&
+              strstr(line, "isError") != NULL,
+          "agent veto: invoke fails with the plugin's reason");
+
+    fclose(to);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "agent veto: exits 0");
+    fclose(from);
+    char got[4096];
+    slurp_file(plog, got, sizeof got);
+    check(strstr(got, "llmkit/conversationResume") != NULL,
+          "agent veto: the plugin saw the resume event");
+}
+
 static void test_agent_tool_streamed(void) {
     agent_stream_case(NULL,
         "streamed agent: invoke replies with the whole block",
@@ -7020,7 +7098,8 @@ static void test_agent(void) {
         engine_t *e = engine_new(NULL, NULL);
         char seedp[512] = "", cfgp[512] = "";
         cJSON *srv = NULL;
-        check(repl_helper_build(&c, "sys text", base, "/bin", false, e,
+        check(repl_helper_build(&c, "sys text", base, "/bin", false,
+                                NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
                                 &srv) == EXIT_OK,
               "helper: build ok");
@@ -7067,7 +7146,8 @@ static void test_agent(void) {
             char seedp2[512] = "", cfgp2[512] = "";
             cJSON *srv2 = NULL;
             e = engine_new(NULL, NULL);
-            check(repl_helper_build(&c, "sys text", base, "/bin", true, e,
+            check(repl_helper_build(&c, "sys text", base, "/bin", true,
+                                    NULL, 10.0, true, e,
                                     seedp2, sizeof seedp2, cfgp2,
                                     sizeof cfgp2, &srv2) == EXIT_OK,
                   "helper: build ok (verbose case)");
@@ -7093,6 +7173,37 @@ static void test_agent(void) {
                   "helper config: the expose renames invoke(input) to "
                   "helper(prompt)");
         }
+        /* plugin inheritance: the session's plugin flags ride the
+           as-tool command line */
+        {
+            char seedp3[512] = "", cfgp3[512] = "";
+            cJSON *srv3 = NULL;
+            e = engine_new(NULL, NULL);
+            check(repl_helper_build(&c, "sys text", base, "/bin", false,
+                                    "node p1.js\x1fpython3 p2.py", 5.0,
+                                    false, e, seedp3, sizeof seedp3, cfgp3,
+                                    sizeof cfgp3, &srv3) == EXIT_OK,
+                  "helper: build ok (plugin case)");
+            if (srv3) cJSON_Delete(srv3);
+            engine_free(e);
+            char got[8192];
+            slurp_file(cfgp3, got, sizeof got);
+            check(strstr(got, "--plugin") != NULL &&
+                      strstr(got, "node p1.js") != NULL &&
+                      strstr(got, "python3 p2.py") != NULL,
+                  "helper config: both plugin commands forwarded");
+            check(strstr(got, "--plugin-timeout 5") != NULL,
+                  "helper config: the timeout forwarded");
+            check(strstr(got, "--plugin-timeout-default allow") != NULL,
+                  "helper config: the default verdict forwarded");
+            /* the seed itself stays clean: plugins are cli state */
+            char seedgot[8192];
+            slurp_file(seedp3, seedgot, sizeof seedgot);
+            check(strstr(seedgot, "plugin") == NULL,
+                  "helper seed: no plugin state in the seed");
+            unlink(seedp3);
+            unlink(cfgp3);
+        }
         repl_helper_cleanup(seedp, cfgp);
         {
             FILE *f = fopen(seedp, "r");
@@ -7113,7 +7224,8 @@ static void test_agent(void) {
         cJSON_AddItemToArray(
             cJSON_GetObjectItemCaseSensitive(with_helper, "tools"), hs);
         e = engine_new(NULL, NULL);
-        check(repl_helper_build(&c, "s", with_helper, "/bin", false, e,
+        check(repl_helper_build(&c, "s", with_helper, "/bin", false,
+                                NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
                                 &srv) == EXIT_OK,
               "helper: build ok (cut case)");
@@ -7950,6 +8062,564 @@ static void test_mcp_repl(void) {
         check(strstr(r.ob ? r.ob : "", "connect_failed") != NULL,
               "mcp-repl: connect failure renders its error line");
         free(r.ob);
+    }
+}
+
+/* ================= plugins (stdio json-rpc conversation hooks) ======= */
+
+/* fake plugin: answers initialize, logs every `llmkit/`-prefixed method
+   to the file argv[1] (method + params json per line), replies per the
+   mode in argv[2]: "pass" empty text on every event, "deny:<text>"
+   non-empty text on every event, "deny:<Event>:<text>" denies only the
+   named event (suffix match: toolCall, toolCallResult, conversationResume),
+   "sleep" never replies (timeout), "crash" exits on the first event,
+   "rpcerr" answers a json-rpc error, "notfound" answers -32601 */
+static const char *FAKE_PLUGIN_PY =
+    "import sys, json, time\n"
+    "logf = open(sys.argv[1], 'a')\n"
+    "mode = sys.argv[2] if len(sys.argv) > 2 else 'pass'\n"
+    "for line in sys.stdin:\n"
+    "    line = line.strip()\n"
+    "    if not line: continue\n"
+    "    m = json.loads(line)\n"
+    "    method = m.get('method')\n"
+    "    rid = m.get('id')\n"
+    "    if method == 'initialize':\n"
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':"
+    "{'protocolVersion':m['params']['protocolVersion'],'capabilities':{},"
+    "'serverInfo':{'name':'fake-plugin','version':'1'}}}), flush=True)\n"
+    "        continue\n"
+    "    if method and method.startswith('llmkit/'):\n"
+    "        logf.write(method + ' ' + json.dumps(m.get('params',{}),"
+    "sort_keys=True) + chr(10)); logf.flush()\n"
+    "        if rid is None: continue\n"
+    "        if mode == 'sleep':\n"
+    "            time.sleep(30)\n"
+    "        elif mode == 'crash':\n"
+    "            sys.exit(1)\n"
+    "        elif mode == 'rpcerr':\n"
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'error':"
+    "{'code':-32000,'message':'boom'}}), flush=True)\n"
+    "        elif mode == 'notfound':\n"
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'error':"
+    "{'code':-32601,'message':'nope'}}), flush=True)\n"
+    "        else:\n"
+    "            txt = ''\n"
+    "            if mode == 'deny':\n"
+    "                txt = 'denied'\n"
+    "            elif mode.startswith('deny:'):\n"
+    "                rest = mode[5:]\n"
+    "                parts = rest.split(':', 1)\n"
+    "                if len(parts) == 2 and method.endswith(parts[0]):\n"
+    "                    txt = parts[1]\n"
+    "                elif len(parts) == 1:\n"
+    "                    txt = rest\n"
+    "            print(json.dumps({'jsonrpc':'2.0','id':rid,'result':"
+    "{'content':[{'type':'text','text':txt}]}}), flush=True)\n"
+    "    elif rid is not None:\n"
+    "        print(json.dumps({'jsonrpc':'2.0','id':rid,'error':{'code':"
+    "-32601,'message':'nope'}}), flush=True)\n";
+
+static void test_plugins(void) {
+    write_file("/tmp/llmkit-test-fake-plugin.py", FAKE_PLUGIN_PY);
+    cap_t cap = { 0 };
+    engine_t *e;
+    int rc;
+
+    /* ---- flag extraction: --plugin repeatable, timeout, default ---- */
+    {
+        char err2[256] = "";
+        char *cmds = NULL;
+        double to = 0;
+        bool deny = false;
+        char *av[] = {"--openai", "http://x", "--plugin", "node a.js",
+                      "--plugin", "python3 b.py", "--plugin-timeout", "2.5",
+                      "--plugin-timeout-default", "allow"};
+        int n = repl_plugin_extract(10, av, &cmds, &to, &deny, err2,
+                                    sizeof err2);
+        check(n == 2, "plugins: flags extracted, range compacted");
+        check(cmds && strstr(cmds, "node a.js") &&
+                  strstr(cmds, "python3 b.py") &&
+                  strchr(cmds, '\x1f') != NULL,
+              "plugins: commands joined in order");
+        check(to == 2.5, "plugins: --plugin-timeout parsed");
+        check(!deny, "plugins: --plugin-timeout-default allow parsed");
+        check_str(av[0], "--openai", "plugins: compaction keeps argv order");
+        free(cmds);
+        /* defaults */
+        cmds = (char *)1;
+        to = 0;
+        deny = false;
+        char *av2[] = {"--openai", "http://x"};
+        check(repl_plugin_extract(2, av2, &cmds, &to, &deny, err2,
+                                  sizeof err2) == 2 &&
+                  cmds == NULL && to == 10.0 && deny,
+              "plugins: defaults 10s timeout, deny");
+        /* errors */
+        char *av3[] = {"--plugin"};
+        check(repl_plugin_extract(1, av3, &cmds, &to, &deny, err2,
+                                  sizeof err2) == -1 &&
+                  strstr(err2, "missing value") != NULL,
+              "plugins: --plugin without value is a usage error");
+        char *av4[] = {"--plugin-timeout", "abc"};
+        check(repl_plugin_extract(2, av4, &cmds, &to, &deny, err2,
+                                  sizeof err2) == -1 &&
+                  strstr(err2, "bad --plugin-timeout") != NULL,
+              "plugins: bad timeout value is a usage error");
+        char *av5[] = {"--plugin-timeout-default", "maybe"};
+        check(repl_plugin_extract(2, av5, &cmds, &to, &deny, err2,
+                                  sizeof err2) == -1 &&
+                  strstr(err2, "allow|deny") != NULL,
+              "plugins: bad default value is a usage error");
+        char *av6[] = {"--plugin-timeout", "1", "--plugin-timeout", "2"};
+        check(repl_plugin_extract(4, av6, &cmds, &to, &deny, err2,
+                                  sizeof err2) == -1 &&
+                  strstr(err2, "twice") != NULL,
+              "plugins: --plugin-timeout twice is a usage error");
+    }
+
+    /* ---- plugin pass: handshake, toolCall/toolCallResult pass,
+              agentResponse + conversationStop notifications logged ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-pass.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s pass", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"let me check\","
+                  "\"partial\":false}",
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p1\"}"},
+              .nrecs = 2, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"done\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "tool said hi",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(10.0, true);
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        check(plugins_connect(pl, perr, sizeof perr) == 0,
+              "plugins: connect + initialize ok");
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        check(engine_start(e) == 0, "plugins: start ok");
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: pass plugin, session exits 0");
+        bool tool_ran = false;
+        for (size_t i = 0; i < cap.n; i++) {
+            if (strstr(cap.v[i], "tool said hi")) tool_ran = true;
+            cJSON *r = cJSON_Parse(cap.v[i]);
+            cJSON_Delete(r);
+        }
+        check(tool_ran, "plugins: pass keeps the tool traffic intact");
+        /* the notifications are fire-and-forget: the child needs a beat
+           to drain its stdin before engine_free kills it */
+        msleep(200);
+        char got[65536];
+        slurp_file(log, got, sizeof got);
+        check(strstr(got, "llmkit/toolCall") != NULL,
+              "plugins: toolCall event reached the plugin");
+        check(strstr(got, "llmkit/toolCallResult") != NULL,
+              "plugins: toolCallResult event reached the plugin");
+        /* agentResponse rides blk_delta (the real wires' streaming
+           path); the fake wire emits records whole, so the notification
+           is not observable here - the toolCall/Stop pair proves the
+           plumbing. conversationResume only fires through the repl's
+           submit path (and steering), not through this raw engine feed
+           - the resume-veto block below covers it */
+        check(strstr(got, "llmkit/conversationStop") != NULL &&
+                  strstr(got, "completed") != NULL,
+              "plugins: conversationStop reason completed");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- toolCall deny: tool never runs, model reads the denial ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-deny.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s "
+                 "deny:toolCall:not-allowed", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p2\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"ok then\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "SHOULD NOT RUN",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(10.0, true);
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: deny keeps the turn going");
+        bool denied = false, ran = false, failed_err = false;
+        for (size_t i = 0; i < cap.n; i++) {
+            cJSON *r = cJSON_Parse(cap.v[i]);
+            int k = rec_classify(r);
+            if (k == R_TOOL_RESPONSE) {
+                if (strstr(cap.v[i], "denied: not-allowed") &&
+                    rec_bool(r, "is_error", false))
+                    denied = true;
+                if (strstr(cap.v[i], "SHOULD NOT RUN")) ran = true;
+            }
+            if (k == R_ERROR &&
+                !strcmp(rec_str(r, "code"), EC_TOOL_FAILED) &&
+                !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "fatal")))
+                failed_err = true;
+            cJSON_Delete(r);
+        }
+        check(denied, "plugins: denied tool answers the model with the "
+                      "reason");
+        check(!ran, "plugins: denied tool never executed");
+        check(failed_err, "plugins: deny emits non-fatal tool_failed");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- toolCallResult deny: the real result never reaches the
+              transcript, the denial replaces it ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-rdeny.log";
+        unlink(log);
+        /* deny only on toolCallResult: mode "deny" hits every event, so
+           the fake needs a pass on toolCall - the log check below pins
+           the difference. simplest: a dedicated mode word */
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s "
+                 "deny:toolCallResult:result-secret", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p3\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"fine\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "TOP-SECRET-RESULT",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(10.0, true);
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: result deny keeps the turn going");
+        bool secret_out = false, denial_in = false;
+        for (size_t i = 0; i < cap.n; i++) {
+            if (strstr(cap.v[i], "TOP-SECRET-RESULT")) secret_out = true;
+            if (strstr(cap.v[i], "denied: result-secret")) denial_in = true;
+        }
+        check(!secret_out, "plugins: denied result absent from the "
+                           "transcript");
+        check(denial_in, "plugins: denial replaces the tool response");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- timeout plugin + default deny: the denial applies ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-sleep.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s sleep", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p4\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"after\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "RAN", .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(0.5, true); /* fast timeout, deny */
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: timed-out plugin (deny default) "
+                             "ends clean");
+        bool ran = false, denied = false;
+        for (size_t i = 0; i < cap.n; i++)
+            if (strstr(cap.v[i], "RAN") && !strstr(cap.v[i], "denied"))
+                ran = true;
+            else if (strstr(cap.v[i], "failed on llmkit/toolCall"))
+                denied = true;
+        check(!ran, "plugins: timeout+deny blocks the tool call");
+        check(denied, "plugins: timeout denial carries the reason");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- timeout + default allow: the tool runs ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-sleep2.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s sleep", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p5\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"after\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "RAN-ALLOWED",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(0.5, false); /* fast timeout, allow */
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: timed-out plugin (allow default) "
+                             "ends clean");
+        bool ran = false;
+        for (size_t i = 0; i < cap.n; i++)
+            if (strstr(cap.v[i], "RAN-ALLOWED")) ran = true;
+        check(ran, "plugins: timeout+allow lets the tool run");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- crashing plugin: default verdict applies, no hang ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-crash.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s crash", log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p7\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"after\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "CRASH-RAN",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(2.0, true);
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: crashing plugin ends clean");
+        /* the crash lands on toolCall (first gated event): the default
+           verdict denies, the tool never runs, the turn goes on */
+        char got[4096];
+        slurp_file(log, got, sizeof got);
+        check(strstr(got, "llmkit/toolCall") != NULL,
+              "plugins: crash plugin saw the first gated event");
+        bool crash_ran = false, crash_denied = false;
+        for (size_t i = 0; i < cap.n; i++) {
+            if (strstr(cap.v[i], "CRASH-RAN")) crash_ran = true;
+            if (strstr(cap.v[i], "failed on llmkit/toolCall"))
+                crash_denied = true;
+        }
+        check(!crash_ran, "plugins: crash + deny default blocks the tool");
+        check(crash_denied, "plugins: crash denial names the failure");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- notfound (-32601): implicit pass everywhere ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-nf.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s notfound",
+                 log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"a.t1\","
+                  "\"arguments\":{\"x\":\"1\"},\"id\":\"p6\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"nf\",\"partial\":"
+                  "false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "NF-RAN",
+                              .rc = 0 } };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        plugins_t *pl = plugins_new(10.0, true);
+        plugins_add(pl, cmd);
+        char perr[256] = "";
+        plugins_connect(pl, perr, sizeof perr);
+        e->plugins = pl;
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        add_tool(e, "a.t1", "test tool");
+        engine_start(e);
+        cap_reset(&cap);
+        rc = engine_run(e);
+        check(rc == EXIT_OK, "plugins: -32601 everywhere ends clean");
+        bool ran = false;
+        for (size_t i = 0; i < cap.n; i++)
+            if (strstr(cap.v[i], "NF-RAN")) ran = true;
+        check(ran, "plugins: -32601 is an implicit pass");
+        engine_free(e);
+        cap_reset(&cap);
+    }
+
+    /* ---- resume veto through the repl: the turn never runs ---- */
+    {
+        char log[] = "/tmp/llmkit-test-plugin-resume.log";
+        unlink(log);
+        char cmd[256];
+        snprintf(cmd, sizeof cmd,
+                 "python3 /tmp/llmkit-test-fake-plugin.py %s "
+                 "deny:conversationResume:nope",
+                 log);
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"SHOULD NOT ANSWER\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        g_factory_wire = fwire_new(turns, 1);
+        repl_opts_t ro = { .default_prompt = prompt_system_prompts_repl,
+                           .plugin_cmds = cmd,
+                           .plugin_timeout = 10.0,
+                           .plugin_deny_default = true };
+        call_cfg_t c;
+        repl_cfg(&c, PROTO_OPENAI);
+        plugins_t *pl = plugins_new(10.0, true);
+        plugins_add(pl, cmd);
+        /* the session's own plugins_t: built by repl_run_ex from the
+           joined commands; here one command with no separator */
+        plugins_free(pl);
+        repl_out_t r = { NULL, 0, 0 };
+        int fd = pipe_feed("hi\n", 3);
+        char *ob = NULL;
+        size_t on = 0;
+        FILE *out = open_memstream(&ob, &on);
+        /* the extract joined nothing: plugin_cmds carries one command,
+           no separator - strtok handles the single token */
+        r.rc = repl_run_ex(&c, &ro, fd, out, "/x", script_factory);
+        fclose(out);
+        close(fd);
+        r.ob = ob;
+        check(r.rc == EXIT_OK, "plugins: resume veto session exits 0");
+        check(strstr(r.ob, "plugin_stop") != NULL &&
+                  strstr(r.ob, "nope") != NULL,
+              "plugins: resume veto shows plugin_stop with the reason");
+        check(strstr(r.ob, "SHOULD NOT ANSWER") == NULL,
+              "plugins: resume veto skipped the turn");
+        free(r.ob);
+        call_cfg_free(&c);
     }
 }
 
@@ -9980,6 +10650,7 @@ int main(void) {
     test_hostile_endpoint();
     fprintf(stderr, "selfcheck: agent-as-tool\n");
     test_agent_tool();
+    test_agent_tool_plugin_veto();
     test_agent_tool_streamed();
     fprintf(stderr, "selfcheck: call\n");
     test_call();
@@ -9991,6 +10662,8 @@ int main(void) {
     test_agent();
     fprintf(stderr, "selfcheck: mcp-repl\n");
     test_mcp_repl();
+    fprintf(stderr, "selfcheck: plugins\n");
+    test_plugins();
     fprintf(stderr, "selfcheck: terminal tools\n");
     test_terminal_tools();
     fprintf(stderr, "selfcheck: llm proxy\n");

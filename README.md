@@ -27,6 +27,7 @@ $ llmkit agent --openai http://localhost:9931/v1 --conversation-store ~/chats/pr
 - Safety: Use `--read-only` to hide the file-writing built-in tools (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`). Search and read tools stay. The helper subagent inherits the restriction.
 - Notifications: `--bell` rings the terminal bell when the llm ends a turn (both `repl` and `agent`). `--end-turn-command '<command>'` runs a shell command instead, for example `--end-turn-command 'notify-send llmkit done'`. They fire on every turn end: success, interruption, or failure.
 - Helper setup: `--helper-model <name>` and `--helper-reasoning-effort <value>` give the `helper` subagent its own model and reasoning effort from boot. Without them the helper inherits the session's. The `/helper-model` and `/helper-thinking` commands change them mid-session (`inherit` follows the session again).
+- Safeguards: `--plugin '<command>'` (repeatable) attaches a stdio json-rpc plugin that watches the conversation and can block tool calls, tool results and prompts - see [docs/plugins.md](docs/plugins.md) and [examples/plugin-audit](examples/plugin-audit). `--plugin-timeout <sec>` (default 10, `0` = forever) bounds each plugin round trip; `--plugin-timeout-default allow|deny` (default `deny`) picks the verdict when a plugin times out, dies or answers garbage. The `helper` subagent inherits the session's plugins.
 
 ### One-off Calls
 For scripts or simple questions, use the `call` command. It takes one prompt and returns one answer.
@@ -111,6 +112,7 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--verbose`, `--conversation-store <file>`, `--no-helper`: Agent-specific options for logging, persistence, and subagent control.
 - `--no-deepwiki`: Disable the bundled DeepWiki MCP server.
 - `--read-only`: (Agent only) Hide the file-writing built-in tools.
+- `--plugin '<command>'`: (repl, agent) Attach a stdio json-rpc conversation plugin - repeatable, evaluation in flag order. `--plugin-timeout <sec>` and `--plugin-timeout-default allow|deny` tune failure handling. See [docs/plugins.md](docs/plugins.md).
 
 ### MCP-REPL Flags
 Requires one transport flag.
