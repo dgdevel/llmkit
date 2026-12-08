@@ -344,7 +344,7 @@ int plugins_request(plugins_t *pl, const char *method, cJSON *params,
             if (pl->deny_default) {
                 buf_clear(text_out);
                 buf_appendf(text_out, "plugin '%s' is not running", p->cmd);
-                return 1;
+                goto deny;
             }
             continue;
         }
@@ -352,13 +352,13 @@ int plugins_request(plugins_t *pl, const char *method, cJSON *params,
         cJSON *args = params ? cJSON_Duplicate(params, 1) : NULL;
         int v = plugin_verdict(pl, p, method, args, text_out, err,
                                sizeof err);
-        if (v == 1) return 1; /* deny: short-circuit */
-        if (v == 2) {         /* failure: the configured default */
+        if (v == 1) goto deny; /* deny: short-circuit */
+        if (v == 2) {          /* failure: the configured default */
             if (pl->deny_default) {
                 buf_clear(text_out);
                 buf_appendf(text_out, "plugin '%s' failed on %s", p->cmd,
                             method);
-                return 1;
+                goto deny;
             }
             buf_clear(text_out);
         }
@@ -366,4 +366,7 @@ int plugins_request(plugins_t *pl, const char *method, cJSON *params,
     }
     cJSON_Delete(params);
     return 0;
+deny:
+    cJSON_Delete(params);
+    return 1;
 }

@@ -456,6 +456,7 @@ cJSON *call_build_user_ex(const char *prompt, const call_cfg_t *c, char *err,
     for (size_t i = 0; i < c->nimages; i++) {
         cJSON *blk = image_block_from_path(c->images[i], err, errsz);
         if (!blk) {
+            cJSON_Delete(content);
             cJSON_Delete(rec);
             return NULL;
         }
@@ -465,6 +466,7 @@ cJSON *call_build_user_ex(const char *prompt, const call_cfg_t *c, char *err,
         cJSON *blk = image_block_from_url(c->image_urls[i]);
         if (!blk) {
             snprintf(err, errsz, "invalid image url '%s'", c->image_urls[i]);
+            cJSON_Delete(content);
             cJSON_Delete(rec);
             return NULL;
         }

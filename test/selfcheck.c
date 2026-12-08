@@ -974,6 +974,7 @@ static char *vc_err(const char *content_json) {
     if (!r) { free(rec); return strdup("parse fail"); }
     char *m = validate_content(cJSON_GetObjectItemCaseSensitive(r, "content"));
     char *out = m ? strdup(m) : NULL;
+    free(m); /* validate_content returns malloc'd; out is the copy */
     free(rec);
     cJSON_Delete(r);
     return out;
@@ -1604,9 +1605,13 @@ static void test_vision_tool(void) {
         buf_init(&out);
         char err[256];
         bool ie = false;
-        int rc = mcp_call((mcp_servers_t *)e->mcp, "load_image",
-                          cJSON_Parse("{\"path\":\"x\"}"), &out, &ie, err,
-                          sizeof err, -1, NULL);
+        int rc;
+        {
+            cJSON *iargs = cJSON_Parse("{\"path\":\"x\"}");
+            rc = mcp_call((mcp_servers_t *)e->mcp, "load_image", iargs, &out,
+                          &ie, err, sizeof err, -1, NULL);
+            cJSON_Delete(iargs); /* mcp_call duplicates, caller keeps */
+        }
         check(rc == 1, "vision: direct mcp_call returns 1");
         check(strstr(err, "engine-internal") != NULL,
               "vision: mcp_call err names engine-internal");
@@ -5220,6 +5225,8 @@ static void test_call(void) {
         free(ob);
         free(eb);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* no turn ran: the engine never
+                                          took it */
         g_factory_wire = NULL;
     }
 
@@ -6234,6 +6241,9 @@ static void test_repl(void) {
               "repl: bare /image says none pending");
         repl_session_free(&r);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* no turn ran: the engine never
+                                          took it */
+        g_factory_wire = NULL;
     }
 
     /* vision: /image clear drops the pending image; the next turn has
@@ -6341,6 +6351,9 @@ static void test_repl(void) {
         check(strstr(r.ob, "/image") != NULL, "repl: /help lists /image");
         repl_session_free(&r);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* no turn ran: the engine never
+                                          took it */
+        g_factory_wire = NULL;
     }
 }
 
@@ -8620,7 +8633,12 @@ static void test_plugins(void) {
               "plugins: resume veto skipped the turn");
         free(r.ob);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* vetoed before the turn: the
+                                          engine never took it */
+        g_factory_wire = NULL;
     }
+
+    cap_destroy(&cap);
 }
 
 static void test_terminal_tools(void) {
@@ -10437,6 +10455,7 @@ static void test_compaction(void) {
             else if (t->kind == T_TREQ) ntreq++;
             else if (t->kind == T_TRESP) ntresp++;
         }
+        cJSON_Delete(rec); /* ingest duplicated what it needs */
     }
     free(dup);
     check(nuser == 2, "compaction: ingest user count");
