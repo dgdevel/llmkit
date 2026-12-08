@@ -373,6 +373,7 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
             if (lno >= (unsigned long long)off &&
                 lno < (unsigned long long)off + (unsigned long long)count) {
                 if (!first) buf_append_byte(out, '\n');
+                buf_appendf(out, "%llu: ", lno + 1);
                 buf_append(out, b.data + start, len);
                 first = false;
             }
@@ -386,6 +387,7 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
         if (lno >= (unsigned long long)off &&
             lno < (unsigned long long)off + (unsigned long long)count) {
             if (!first) buf_append_byte(out, '\n');
+            buf_appendf(out, "%llu: ", lno + 1);
             buf_append(out, b.data + start, len);
         }
         lno++;

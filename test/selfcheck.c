@@ -2715,7 +2715,7 @@ static void test_builtin(void) {
     t = bc_call("file_read",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
                 "\"lines_offset\":1,\"lines_length\":2}", &ie);
-    check_str(t, "beta\ngamma", "builtin: file_read slice");
+    check_str(t, "2: beta\n3: gamma", "builtin: file_read slice");
     free(t);
 
     t = bc_call("file_read",
@@ -2737,7 +2737,7 @@ static void test_builtin(void) {
     t = bc_call("file_read",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
                 "\"lines_offset\":1,\"lines_length\":2}", &ie);
-    check_str(t, "b:\n  x", "builtin: file_edit kept relative indent");
+    check_str(t, "2: b:\n3:   x", "builtin: file_edit kept relative indent");
     free(t);
 
     t = bc_call("file_edit",

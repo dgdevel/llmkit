@@ -35,7 +35,7 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 | `download` | `url: string, outputfile: string` | confirmation |
 | `files_list` | `path: string, regex: string, recurse_subdirectories: bool = false, show_hidden_files: bool = false` | one line per entry |
 | `files_search` | `path: string, regex: string, show_hidden_files: bool = false` | entries plus matching line numbers |
-| `file_read` | `path: string, lines_offset: int, lines_length: int` | the requested lines |
+| `file_read` | `path: string, lines_offset: int, lines_length: int` | the requested lines, each prefixed with its 1-based line number (`$line_number: $line_content`) |
 | `file_create` | `path: string, content: string, overwrite: bool = false` | confirmation |
 | `file_edit` | `path: string, oldString: string, newString: string, line_number: int` | confirmation |
 | `file_delete` | `path: string` | confirmation |
@@ -135,7 +135,7 @@ rw- 1.1kb src/engine.c, 2050 lines
 
 ### file_read(path, lines_offset, lines_length)
 
-The tool makes sure that the path is a regular textual file (same textual rule as above). It answers the requested lines joined with `\n`. `lines_offset` is the 0-based index of the first line. `lines_length` is the number of lines. An offset past the end of the file is an error.
+The tool makes sure that the path is a regular textual file (same textual rule as above). It answers the requested lines joined with `\n`, each prefixed with its 1-based line number in the form `$line_number: $line_content` (same numbering as `file_edit`'s `line_number`). `lines_offset` is the 0-based index of the first line. `lines_length` is the number of lines. An offset past the end of the file is an error.
 
 ### file_create(path, content, overwrite=false)
 

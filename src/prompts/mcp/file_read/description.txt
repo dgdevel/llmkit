@@ -1,0 +1,1 @@
+The output prefixes each line with its 1-based line number as "$line_number: $line_content". lines_offset is the 0-based index of the first line to return, the same number of lines is skipped from the start of the file.
