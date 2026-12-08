@@ -1050,8 +1050,12 @@ static int engine_run_inner(engine_t *e) {
             cJSON_AddStringToObject(out.final_rec, "timestamp", ts);
             cJSON_AddNumberToObject(out.final_rec, "duration_s", turn_s);
             if (e->wire) {
-                cJSON *ut = wire_usage_tree(e->wire);
-                if (ut) cJSON_AddItemToObject(out.final_rec, "usage", ut);
+                /* the wire may have attached usage itself (the stream's
+                   final record): a second key would duplicate it */
+                if (!cJSON_GetObjectItemCaseSensitive(out.final_rec, "usage")) {
+                    cJSON *ut = wire_usage_tree(e->wire);
+                    if (ut) cJSON_AddItemToObject(out.final_rec, "usage", ut);
+                }
             }
         }
         if (kind == TURN_FATAL) {

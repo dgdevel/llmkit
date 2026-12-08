@@ -675,7 +675,9 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
     if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE)
         rc = acp_session_bundle(st, s, &c);
     if (rc == 0) {
-        cJSON *opts = repl_build_options();
+        /* NULL opts: the plain display interval, no --max-tool-rounds
+           (acp has no such flag; the engine's default stands) */
+        cJSON *opts = repl_build_options(NULL);
         engine_apply_config_record(s->e, opts);
         cJSON_Delete(opts);
     }

@@ -2186,10 +2186,14 @@ static int slash_dispatch(slash_state_t *sl, const char *s, engine_t *e) {
     return 0;
 }
 
-cJSON *repl_build_options(void) {
+cJSON *repl_build_options(const repl_opts_t *o) {
     cJSON *t = cJSON_CreateObject();
     cJSON_AddStringToObject(t, "type", "options");
     cJSON_AddNumberToObject(t, "stream_interval", 0);
+    /* --max-tool-rounds: the engine's unlimited default stays when the
+       flag is absent or negative (the record's own floor is -1) */
+    if (o && o->max_tool_rounds >= 0)
+        cJSON_AddNumberToObject(t, "max_tool_rounds", o->max_tool_rounds);
     return t;
 }
 
@@ -2334,7 +2338,7 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
     {
         /* the one record call does not compile: display latency is the
            point, every streamed chunk renders as it arrives */
-        cJSON *opts = repl_build_options();
+        cJSON *opts = repl_build_options(o);
         engine_apply_config_record(e, opts);
         cJSON_Delete(opts);
     }
@@ -2745,7 +2749,8 @@ static void repl_usage(FILE *out) {
           "                [--header <name=value>]...\n"
           "                [--mcp-proxy <config>]... "
           "[--terminal-tool <name.tool>]... [--vision]\n"
-          "                [--plugin <command>]... "
+          "                [--max-tool-rounds <n>] "
+          "[--plugin <command>]... "
           "[--plugin-timeout <sec>] "
           "[--plugin-timeout-default allow|deny]\n"
           "                [--bell] [--end-turn-command <command>]\n",
@@ -2762,9 +2767,16 @@ int cmd_repl(int argc, char **argv) {
     char *plugin_cmds = NULL;
     double plugin_timeout = 10.0;
     bool plugin_deny = true;
+    long max_rounds = -1;
     int n = repl_plugin_extract(argc - 2, argv + 2, &plugin_cmds,
                                 &plugin_timeout, &plugin_deny, err,
                                 sizeof err);
+    if (n >= 0) {
+        int m = repl_rounds_extract(n, argv + 2, &max_rounds, err,
+                                    sizeof err);
+        if (m < 0) n = -1;
+        else n = m;
+    }
     if (n >= 0) {
         int t = repl_endturn_extract(n, argv + 2, &bell, &endcmd, err,
                                      sizeof err);
@@ -2785,7 +2797,8 @@ int cmd_repl(int argc, char **argv) {
                       .end_turn_command = endcmd,
                       .plugin_cmds = plugin_cmds,
                       .plugin_timeout = plugin_timeout,
-                      .plugin_deny_default = plugin_deny };
+                      .plugin_deny_default = plugin_deny,
+                      .max_tool_rounds = max_rounds };
     int rc = repl_run_ex(&c, &o, STDIN_FILENO, stdout, exe, NULL);
     call_cfg_free(&c);
     free(plugin_cmds);
@@ -3050,6 +3063,39 @@ int repl_plugin_extract(int argc, char **argv, char **cmds_out,
     return n;
 }
 
+/* pull --max-tool-rounds <n> out of the repl/agent flag range, in place
+   (the pattern of repl_store_extract above); -1 when absent */
+int repl_rounds_extract(int argc, char **argv, long *rounds_out, char *err,
+                        size_t errsz) {
+    int n = 0;
+    *rounds_out = -1;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--max-tool-rounds")) {
+            if (*rounds_out >= 0) {
+                snprintf(err, errsz, "--max-tool-rounds given twice");
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for --max-tool-rounds");
+                return -1;
+            }
+            char *end = NULL;
+            long v = strtol(argv[i + 1], &end, 10);
+            if (!end || *end || v < 0) {
+                snprintf(err, errsz, "bad --max-tool-rounds value '%s' "
+                                     "(a non-negative integer)",
+                         argv[i + 1]);
+                return -1;
+            }
+            *rounds_out = v;
+            i++;
+            continue;
+        }
+        argv[n++] = argv[i];
+    }
+    return n;
+}
+
 static void agent_usage(FILE *out) {
     fputs("usage: llmkit agent (--anthropic|--openai|--openai-responses) "
           "<api_base>\n"
@@ -3067,7 +3113,8 @@ static void agent_usage(FILE *out) {
           "                [--no-deepwiki] [--read-only] [--vision] [--bell]\n"
           "                [--plugin <command>]... "
           "[--plugin-timeout <sec>]\n"
-          "                [--plugin-timeout-default allow|deny] "
+          "                [--max-tool-rounds <n>] "
+          "[--plugin-timeout-default allow|deny] "
           "[--end-turn-command <command>]\n",
           out);
 }
@@ -3085,17 +3132,24 @@ int cmd_agent_repl(int argc, char **argv) {
     double plugin_timeout = 10.0;
     bool plugin_deny = true;
     bool bell = false;
+    long max_rounds = -1;
     call_cfg_t c;
     int n = repl_store_extract(argc - 2, argv + 2, &store, err, sizeof err);
     if (n >= 0) {
+        int q = repl_rounds_extract(n, argv + 2, &max_rounds, err,
+                                    sizeof err);
+        if (q < 0)
+            n = -1;
+        else {
+        n = q;
         int g = repl_plugin_extract(n, argv + 2, &plugin_cmds,
                                     &plugin_timeout, &plugin_deny, err,
                                     sizeof err);
         if (g < 0)
             n = -1;
         else {
-        n = g;
-        int h = repl_nohelper_extract(n, argv + 2, err, sizeof err);
+            n = g;
+            int h = repl_nohelper_extract(n, argv + 2, err, sizeof err);
         if (h < 0)
             n = -1;
         else {
@@ -3169,7 +3223,8 @@ int cmd_agent_repl(int argc, char **argv) {
                                       .end_turn_command = endcmd,
                                       .plugin_cmds = plugin_cmds,
                                       .plugin_timeout = plugin_timeout,
-                                      .plugin_deny_default = plugin_deny };
+                                      .plugin_deny_default = plugin_deny,
+                                      .max_tool_rounds = max_rounds };
                     int rc = repl_run_ex(&c, &o, STDIN_FILENO, stdout, exe,
                                          NULL);
                     call_cfg_free(&c);
@@ -3178,6 +3233,7 @@ int cmd_agent_repl(int argc, char **argv) {
                 }
             }
         }
+    }
     }
     }
     }

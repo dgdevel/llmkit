@@ -5560,7 +5560,7 @@ static void test_repl(void) {
         call_cfg_free(&t);
     }
     {
-        cJSON *o = repl_build_options();
+        cJSON *o = repl_build_options(NULL);
         buf_t b;
         buf_init(&b);
         buf_append_tree(&b, o);
@@ -5568,6 +5568,21 @@ static void test_repl(void) {
                   "{\"type\":\"options\",\"stream_interval\":0}",
                   "repl: the one compiled options record");
         buf_free(&b);
+        /* --max-tool-rounds lands as an options field; the record's
+           exact shape with the flag set */
+        repl_opts_t ro;
+        memset(&ro, 0, sizeof ro);
+        ro.max_tool_rounds = 12;
+        cJSON *o2 = repl_build_options(&ro);
+        buf_t b2;
+        buf_init(&b2);
+        buf_append_tree(&b2, o2);
+        check_str(b2.data ? b2.data : "",
+                  "{\"type\":\"options\",\"stream_interval\":0,"
+                  "\"max_tool_rounds\":12}",
+                  "repl: --max-tool-rounds in the options record");
+        buf_free(&b2);
+        cJSON_Delete(o2);
         cJSON_Delete(o);
     }
     {

@@ -76,10 +76,15 @@ fuzz/fuzz_%: fuzz/fuzz_%.c $(SRC) src/llmkit.h src/prompts.gen.h | check-ascii
 
 # prompt texts bundled into the binary: tools/gen-prompts.sh preprocesses
 # src/prompts/**/*.txt into src/prompts.gen.{c,h} (a changed txt or script
-# regenerates them before the next compilation). both targets share the
-# one recipe run: gen-prompts.sh writes the pair together.
-src/prompts.gen.c src/prompts.gen.h: $(PROMPTS_TXT) src/banner.txt tools/gen-prompts.sh
+# regenerates them before the next compilation). the .c target owns the one
+# recipe run (gen-prompts.sh writes the pair together); the .h hangs off it
+# as a plain dependency - the old "both targets, one recipe" form ran the
+# script twice under -j (two rules, same recipe, concurrent), and the two
+# runs interleaved on the tmp files, doubling the header.
+src/prompts.gen.c: $(PROMPTS_TXT) src/banner.txt tools/gen-prompts.sh
 	tools/gen-prompts.sh
+
+src/prompts.gen.h: src/prompts.gen.c
 
 # runs before every compilation (order-only: gates the build without
 # forcing a relink when nothing changed)

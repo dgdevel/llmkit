@@ -1106,8 +1106,6 @@ int mcp_repl_run(const mcp_repl_cfg_t *c, int in_fd, FILE *out);
 
 /* ================= repl.c ================= */
 
-cJSON *repl_build_options(void); /* stream_interval 0 (requirements sec.12) */
-
 /* the agent session's extras over the repl surface (design sec.12) */
 typedef struct repl_opts {
     const char *default_prompt; /* the bundled default when --system-prompt
@@ -1156,7 +1154,14 @@ typedef struct repl_opts {
                                    ends a turn */
     const char *end_turn_command; /* shell command run when the llm ends
                                    a turn; NULL = none */
+    long max_tool_rounds;     /* --max-tool-rounds: cap on the llm rounds
+                                  per turn; -1 = the engine's default
+                                  (unlimited) */
 } repl_opts_t;
+
+cJSON *repl_build_options(const repl_opts_t *o); /* stream_interval 0
+    (requirements sec.12); --max-tool-rounds lands here as an options
+    field when set */
 
 /* run the chat session: records compiled from c, input lines from in_fd,
    rendered transcript on out. Returns the exit code (design sec.12). */
@@ -1204,6 +1209,11 @@ int repl_endturn_extract(int argc, char **argv, bool *bell_out,
    *cmds_out is NULL when no --plugin was seen */
 int repl_plugin_extract(int argc, char **argv, char **cmds_out,
                         double *timeout_out, bool *deny_out, char *err,
+                        size_t errsz);
+/* pull --max-tool-rounds <n> out of the repl/agent flag range, in place;
+ * -1 when absent (the engine's default: unlimited). returns the compacted
+ * count, or -1 with err filled */
+int repl_rounds_extract(int argc, char **argv, long *rounds_out, char *err,
                         size_t errsz);
 /* build the helper's two config files (a jsonl seed for agent-as-tool,
    a jsonl mcp-proxy config renaming its `invoke` to `helper`) plus the
