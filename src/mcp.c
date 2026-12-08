@@ -709,6 +709,16 @@ bool mcp_tool_is_terminal(mcp_servers_t *m, const char *tool) {
     return false;
 }
 
+bool mcp_tool_of_server(mcp_servers_t *m, const char *tool,
+                        const char *server) {
+    if (!m || !tool || !server) return false;
+    for (size_t i = 0; i < m->listing.n; i++)
+        if (!strcmp(m->listing.v[i].exposed_name, tool))
+            return m->listing.v[i].srv &&
+                   !strcmp(m->listing.v[i].srv->name, server);
+    return false;
+}
+
 /* ================= tools/call ================= */
 
 /* join a tools/call result's text content blocks with \n; the count of

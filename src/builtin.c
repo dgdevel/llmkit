@@ -322,6 +322,35 @@ int builtin_handle(void *ctx, const char *method, cJSON *params, cJSON *id,
     return 1;
 }
 
+char *builtin_tool_call_text(const char *name, const char *json_args) {
+    if (!name) return NULL;
+    size_t ti = TOOLS_N;
+    for (size_t i = 0; i < TOOLS_N; i++)
+        if (!strcmp(TOOLS[i].name, name)) ti = i;
+    if (ti == TOOLS_N) return NULL;
+    if (g_builtin_read_only && tool_is_write(name)) return NULL;
+    cJSON *args = json_args ? cJSON_Parse(json_args) : NULL;
+    if (json_args && !args) return NULL;
+    if (args && !cJSON_IsObject(args)) {
+        cJSON_Delete(args);
+        return NULL;
+    }
+    cJSON *empty = NULL;
+    if (!args) {
+        empty = cJSON_CreateObject();
+        args = empty;
+    }
+    buf_t out;
+    buf_init(&out);
+    bool is_error = false;
+    TOOL_FNS[ti](args, &out, &is_error);
+    cJSON_Delete(empty);
+    char *text = NULL;
+    if (!is_error) text = buf_steal(&out, NULL);
+    buf_free(&out);
+    return text;
+}
+
 int cmd_builtin(int argc, char **argv) {
     /* crash_report_init runs in main() for every subcommand now */
     for (int i = 2; i < argc; i++) {

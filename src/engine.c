@@ -177,6 +177,10 @@ void engine_free(engine_t *e) {
     for (size_t i = 0; i < e->npending; i++) cJSON_Delete(e->pending[i]);
     free(e->pending);
     free(e->terminal_id);
+    for (size_t i = 0; i < e->nfr_seen; i++) free(e->fr_seen[i]);
+    free(e->fr_seen);
+    for (size_t i = 0; i < e->nfr_analyzed; i++) free(e->fr_analyzed[i]);
+    free(e->fr_analyzed);
     cJSON_Delete(e->vision_pending_user);
     plugins_free(e->plugins);
     if (e->inq && !e->inq_shared)
@@ -652,6 +656,97 @@ static int vision_load_image(engine_t *e, cJSON *args, buf_t *text_out,
     return 0;
 }
 
+/* ---- the agent's file_read enrichment ---- */
+
+/* files with this many lines or more get the outline prefix on their
+   first read; smaller ones are quoted whole anyway */
+#define FR_ENRICH_MIN_LINES 100
+
+static bool fr_in(char **set, size_t n, const char *s) {
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(set[i], s)) return true;
+    return false;
+}
+
+static void fr_add(char ***set, size_t *n, size_t *cap, const char *s) {
+    if (fr_in(*set, *n, s)) return;
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 8;
+        char **v = realloc(*set, nc * sizeof(char *));
+        if (!v) return; /* state loss only: the worst case is a second
+                           enrichment or a missed one */
+        *set = v;
+        *cap = nc;
+    }
+    char *d = strdup(s);
+    if (!d) return;
+    (*set)[(*n)++] = d;
+}
+
+/* the first file_read of a path the model never analyzed, on a file
+   over the line threshold, is prefixed with its file_analyze output
+   and a blank line. the path is marked seen either way, so the model's
+   second read is a plain one. builtin server only: a user server's
+   same-named tool is not the bundled schema */
+static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
+    if (!r->tool || !r->args) return;
+    mcp_servers_t *m = (mcp_servers_t *)e->mcp;
+    bool read = !strcmp(r->tool, "file_read");
+    bool analyze = !strcmp(r->tool, "file_analyze");
+    if (!read && !analyze) return;
+    if (!mcp_tool_of_server(m, r->tool, "builtin")) return;
+    const char *path =
+        rec_str(r->args, "path");
+    if (!path || !*path) return;
+    if (analyze) {
+        fr_add(&e->fr_analyzed, &e->nfr_analyzed, &e->cfr_analyzed, path);
+        return;
+    }
+    if (fr_in(e->fr_seen, e->nfr_seen, path)) return;
+    fr_add(&e->fr_seen, &e->nfr_seen, &e->cfr_seen, path);
+    if (fr_in(e->fr_analyzed, e->nfr_analyzed, path)) return;
+    if (!text || !text->data) return;
+    /* line count of the whole file (a cheap scan: newline bytes) */
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    unsigned long long nlines = 0;
+    int c, last = '\n';
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '\n') nlines++;
+        last = c;
+    }
+    fclose(f);
+    if (last != '\n' && last != EOF) nlines++;
+    if (nlines < FR_ENRICH_MIN_LINES) return;
+    /* the outline: the bundled file_analyze, in-process */
+    buf_t ja;
+    buf_init(&ja);
+    buf_append_str(&ja, "{\"path\":");
+    cJSON *pstr = cJSON_CreateString(path);
+    char *pjs = pstr ? cJSON_PrintUnformatted(pstr) : NULL;
+    cJSON_Delete(pstr);
+    if (!pjs) {
+        buf_free(&ja);
+        return;
+    }
+    buf_append_str(&ja, pjs);
+    cJSON_free(pjs);
+    buf_append_byte(&ja, '}');
+    char *outline = builtin_tool_call_text("file_analyze", ja.data);
+    buf_free(&ja);
+    if (!outline) return; /* unsupported type: no prefix, plain read */
+    buf_t nb;
+    buf_init(&nb);
+    buf_append_str(&nb, outline);
+    free(outline);
+    buf_append_byte(&nb, '\n');
+    if (nb.data && nb.len && nb.data[nb.len - 1] != '\n')
+        buf_append_byte(&nb, '\n');
+    buf_append(&nb, text->data, text->len);
+    buf_free(text);
+    *text = nb;
+}
+
 static void run_tool(engine_t *e, trec_t *r) {
     buf_t text;
     buf_init(&text);
@@ -710,6 +805,10 @@ static void run_tool(engine_t *e, trec_t *r) {
         engine_emit_error(e, EC_TOOL_FAILED, err[0] ? err : "tool failed",
                           false);
     } else {
+        /* the agent's file_read enrichment: the first read of a file
+           the model never analyzed, when the file is big, is prefixed
+           with its file_analyze outline (builtin server only) */
+        if (!is_err) fr_enrich(e, r, &text);
         /* the plugins' gate on the tool result before it reaches the
            transcript (and the model): a non-empty verdict discards the
            real result, the model reads the denial instead */

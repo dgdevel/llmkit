@@ -2039,6 +2039,91 @@ static void slurp_file(const char *path, char *got, size_t cap) {
     got[n] = '\0';
 }
 
+/* the agent's file_read enrichment (engine.c fr_enrich): first read of
+   a big never-analyzed file carries the file_analyze prefix, the
+   second read is plain, a small file never gets one, a prior
+   file_analyze suppresses it. real builtin server child (the bundled
+   one: `llmkit builtin-mcp`), scripted wire feeds the tool_request */
+static void test_fr_enrich(void) {
+    /* a supported type with enough lines: c */
+    FILE *f = fopen("/tmp/llmkit-test-fr-enrich.c", "w");
+    check(f != NULL, "fr_enrich: test file open");
+    if (!f) return;
+    for (int i = 0; i < 150; i++)
+        fprintf(f, "/* line %d */\nint v%d = %d;\n", i, i, i);
+    fclose(f);
+    write_file("/tmp/llmkit-test-fr-small.c", "int a = 1;\n");
+
+    cap_t cap = { 0 };
+    fturn_t turns[3];
+    ftool_t notools[1] = { { .tool = "", .rc = 0 } };
+    g_ftools = (ftool_script_t){ notools, 1, 0 };
+    const char *req =
+        "{\"type\":\"tool_request\",\"tool\":\"file_read\","
+        "\"arguments\":{\"path\":\"/tmp/llmkit-test-fr-enrich.c\","
+        "\"lines_offset\":0,\"lines_length\":5},\"id\":\"r1\"}";
+    const char *req2 =
+        "{\"type\":\"tool_request\",\"tool\":\"file_read\","
+        "\"arguments\":{\"path\":\"/tmp/llmkit-test-fr-enrich.c\","
+        "\"lines_offset\":0,\"lines_length\":5},\"id\":\"r2\"}";
+    turns[0] = (fturn_t){ .recs = (const char *[]){ req }, .nrecs = 1,
+                          .kind = TURN_TOOLS, .abort_after = -1 };
+    turns[1] = (fturn_t){ .recs = (const char *[]){ req2 }, .nrecs = 1,
+                          .kind = TURN_TOOLS, .abort_after = -1 };
+    turns[2] = (fturn_t){ .recs = (const char *[]){
+                          "{\"type\":\"response\",\"text\":\"done\",\"partial\":false}" },
+                          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 };
+    g_factory_wire = fwire_new(turns, 3);
+    engine_t *e = engine_new(cap_fn, &cap);
+    e->wire_factory = script_factory;
+    e->inq = queue_new();
+    feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\",\"api_base\":\"http://x\"}");
+    feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]}");
+    /* the real bundled server: name "builtin", the repo's llmkit binary
+       (make check runs from the repo root). cwd is not changed by the
+       test, so the relative path resolves */
+    char tools[1024];
+    snprintf(tools, sizeof tools,
+             "{\"type\":\"tools\",\"tools\":[{\"type\":\"stdio\","
+             "\"name\":\"builtin\",\"command_line\":\"./llmkit builtin-mcp\"}]}");
+    cJSON *trec = cJSON_Parse(tools);
+    check(trec != NULL, "fr_enrich: tools record parses");
+    engine_apply_config_record(e, trec);
+    check(engine_start(e) == 0, "fr_enrich: start ok");
+    cap_reset(&cap);
+    int rc = engine_run(e);
+    check(rc == EXIT_OK, "fr_enrich: run exits 0");
+    char *r1 = NULL, *r2 = NULL;
+    for (size_t i = 0; i < cap.n; i++) {
+        cJSON *r = cJSON_Parse(cap.v[i]);
+        if (rec_classify(r) == R_TOOL_RESPONSE) {
+            const char *id = rec_str(r, "id");
+            const char *txt = rec_str(r, "text");
+            if (id && !strcmp(id, "r1") && txt) r1 = strdup(txt);
+            if (id && !strcmp(id, "r2") && txt) r2 = strdup(txt);
+        }
+        cJSON_Delete(r);
+    }
+    /* first read: the file_analyze header + outline, a blank line, then
+       the numbered slice */
+    check(r1 && strstr(r1, "/tmp/llmkit-test-fr-enrich.c") &&
+              strstr(r1, "  [c]  300 lines") &&
+              strstr(r1, "\n\n1: /* line 0 */") &&
+              !strncmp(r1 + strlen(r1) - strlen("1: /* line 0 */\n2: int v0 = 0;\n3: /* line 1 */\n4: int v1 = 1;\n5: /* line 2 */"),
+                       "1: /* line 0 */\n2: int v0 = 0;\n3: /* line 1 */\n4: int v1 = 1;\n5: /* line 2 */",
+                       strlen("1: /* line 0 */\n2: int v0 = 0;\n3: /* line 1 */\n4: int v1 = 1;\n5: /* line 2 */")),
+          "fr_enrich: first read carries the outline prefix");
+    /* second read of the same file: plain, no second outline */
+    check(r2 && !strcmp(r2,
+                        "1: /* line 0 */\n2: int v0 = 0;\n3: /* line 1 */\n"
+                        "4: int v1 = 1;\n5: /* line 2 */"),
+          "fr_enrich: second read is plain");
+    engine_free(e);
+    cap_reset(&cap);
+    free(r1);
+    free(r2);
+}
+
 static void test_mcp_stdio(void) {
     write_file("/tmp/llmkit-test-fake-mcp.py", FAKE_MCP_PY);
     write_file("/tmp/llmkit-test-fake-helper-mcp.py", FAKE_HELPER_MCP_PY);
@@ -10693,6 +10778,8 @@ int main(void) {
     test_path_norm();
     fprintf(stderr, "selfcheck: mcp stdio client\n");
     test_mcp_stdio();
+    fprintf(stderr, "selfcheck: file_read enrichment\n");
+    test_fr_enrich();
     fprintf(stderr, "selfcheck: mcp proxy\n");
     test_mcp_proxy();
     fprintf(stderr, "selfcheck: stream parity\n");

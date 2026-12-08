@@ -628,6 +628,17 @@ struct engine {
        call; run_tool attaches it to the tool_response) */
     mcp_usage_t usage;
 
+    /* the agent's file_read enrichment (run_tool): paths already read
+       this session, and paths the model analyzed before reading. the
+       first read of a not-yet-analyzed file with more than
+       FR_ENRICH_MIN_LINES lines is prefixed with its file_analyze
+       outline. NULL/empty = no state yet */
+    char **fr_seen;    /* strdup'd paths, read or analyzed */
+    size_t nfr_seen, cfr_seen;
+    char **fr_analyzed; /* strdup'd paths with a file_analyze in the
+                           session */
+    size_t nfr_analyzed, cfr_analyzed;
+
     /* seams for tests */
     tool_exec_fn tool_exec;
     wire_t *(*wire_factory)(struct engine *e);
@@ -734,6 +745,9 @@ mcp_server_t *mcp_find(mcp_servers_t *m, const char *name);
 /* exposed name (server.tool) marked terminal by its server's
    terminal_tools; false when unknown (design sec.6) */
 bool mcp_tool_is_terminal(mcp_servers_t *m, const char *tool);
+/* whether the exposed tool name resolves to the named server through
+   the listing (bare names included; false when unknown) */
+bool mcp_tool_of_server(mcp_servers_t *m, const char *tool, const char *server);
 /* raw call: 0 ok (result tree owned by caller), 1 failed (err), 2 timeout */
 int mcp_call_raw(mcp_server_t *srv, const char *upstream_tool,
                  const cJSON *args, cJSON **result_out, char *err, size_t errsz,
@@ -918,6 +932,11 @@ void builtin_set_read_only(bool ro);
 /* the directory the tool calls resolve relative paths against (the
    acp server's per-session children); NULL = inherit the spawner's */
 void builtin_set_cwd(const char *cwd);
+/* run one builtin tool in-process (the agent's file_read enrichment
+   runs file_analyze this way): name and json arguments as the
+   tools/call request carries them. returns the malloc'd text payload,
+   NULL on a failed call (unknown tool, bad arguments, is_error) */
+char *builtin_tool_call_text(const char *name, const char *json_args);
 
 /* ================= call.c ================= */
 
