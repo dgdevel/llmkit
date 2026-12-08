@@ -1,1 +1,3 @@
-Run a command line, long running get backgrounded, get first and last 3 lines and pointers to stdout and stderr
+Run a command line, long running get backgrounded.
+Returns exit status, duration, first and last 3 lines, path to complete stdout and stderr separated and timestamped for deep analysis.
+If backgrounded you get last output of current running process for monitoring with process_status.
