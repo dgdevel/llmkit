@@ -31,3 +31,6 @@ fuzz/fuzz_mcp_tools
 # reference clones kept out of the tree
 fuzz/seeds/mdterm/*
 !fuzz/seeds/mdterm/sample-md.jsonl
+
+# ignore sub project for benchmarking
+agents-last-exam/
