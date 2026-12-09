@@ -3569,7 +3569,7 @@ static void test_builtin(void) {
        tail, temp file */
     t = bc_call("process_exec", "{\"cmdline\":\"echo one; echo two\"}", &ie);
     check(!ie && t && strstr(t, "Exit code: 0\n") &&
-              strstr(t, "First and last three output lines:\n") &&
+              strstr(t, "First and last five output lines:\n") &&
               strstr(t, ": one\n") && strstr(t, ": two\n") &&
               strstr(t, "To repeat invocation use ") &&
               strstr(t, ".sh as cmdline.") &&
@@ -3585,12 +3585,14 @@ static void test_builtin(void) {
     check(!ie && t && strstr(t, "Exit code: 0") &&
               !strstr(t, "To repeat invocation use ") &&
               !strstr(t, ".sh") &&
-              strstr(t, "First and last three output lines:\n") &&
+              strstr(t, "First and last five output lines:\n") &&
               strstr(t, ": 1\n") && strstr(t, ": 2\n") &&
-              strstr(t, ": 3\n") && strstr(t, "[... 6 lines omitted ...]\n") &&
+              strstr(t, ": 3\n") && strstr(t, ": 4\n") &&
+              strstr(t, ": 5\n") && strstr(t, "[... 2 lines omitted ...]\n") &&
+              strstr(t, ": 8\n") && strstr(t, ": 9\n") &&
               strstr(t, ": 10\n") && strstr(t, ": 11\n") &&
-              strstr(t, ": 12\n") && !strstr(t, ": 4\n") &&
-              !strstr(t, ": 5\n") && !strstr(t, ": 9\n") &&
+              strstr(t, ": 12\n") && !strstr(t, ": 6\n") &&
+              !strstr(t, ": 7\n") &&
               strstr(t, "Process output available in") &&
               strstr(t, " (12 lines) and ") &&
               strstr(t, "(0 lines). Use file_read to get content.") &&
@@ -3688,7 +3690,9 @@ static void test_builtin(void) {
     free(t);
 
     /* five lines: shown whole, head and tail overlap, no gap - and
-       no temp-file note, nothing is hidden */
+       no temp-file note, nothing is hidden. (with head and tail at
+       five lines each the overlap holds up to ten lines; eight are
+       already covered above) */
     t = bc_call("process_exec",
                 "{\"cmdline\":"
                 "\"echo a; echo b; echo c; echo d; echo e\"}",
@@ -3796,7 +3800,7 @@ static void test_builtin(void) {
     t = bc_call("process_status", fown, &ie);
     check(!ie && t && strstr(t, "is still running") &&
               strstr(t, "not spawned by this server") &&
-              !strstr(t, "First and last three output lines"),
+              !strstr(t, "First and last five output lines"),
           "builtin: process_status of a foreign running pid");
     free(t);
 
@@ -3874,7 +3878,7 @@ static void test_builtin(void) {
         t = bc_call("process_wait", fargs, &ie);
         check(!ie && t && strstr(t, "is still running") &&
                   strstr(t, "not spawned by this server") &&
-                  !strstr(t, "First and last three output lines"),
+                  !strstr(t, "First and last five output lines"),
               "builtin: process_wait foreign pid timeout expiry");
         free(t);
         kill(fpid, SIGKILL);

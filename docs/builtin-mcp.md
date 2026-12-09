@@ -205,11 +205,15 @@ The reply for a finished process:
 Exit code: ${code}
 Duration: ${seconds, three decimals}
 To repeat invocation use ${script path} as cmdline.
-First and last three output lines:
+First and last five output lines:
+HH:MM:SS: ${line}
+HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 [... ${n} lines omitted ...]
+HH:MM:SS: ${line}
+HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
 HH:MM:SS: ${line}
@@ -219,20 +223,20 @@ The reply for one still running after the wait (no duration line: the process ha
 
 ```
 PID ${pid} is still running.
-First and last three output lines:
+First and last five output lines:
 ...
 Use process_status or process_wait.
 ```
 
 The `To repeat invocation use ... as cmdline.` line in the finished reply names the temp script: run it again through `sh '${path}'` (posix) or `powershell -File '${path}'` (windows) for the same invocation.
 
-`First and last three output lines` carries whatever the process printed so far: the first three lines, `[... ${n} lines omitted ...]` (the number of unquoted lines between head and tail), the last three. A process with six lines or fewer is quoted whole. Head and tail overlap there, so each line prints once and no omitted-lines marker appears. Each line keeps only its timestamp: the stream a line belongs to is the file it lives in. A quoted line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows the quote:
+`First and last five output lines` carries whatever the process printed so far: the first five lines, `[... ${n} lines omitted ...]` (the number of unquoted lines between head and tail), the last five. A process with ten lines or fewer is quoted whole. Head and tail overlap there, so each line prints once and no omitted-lines marker appears. Each line keeps only its timestamp: the stream a line belongs to is the file it lives in. A quoted line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows the quote:
 
 ```
 Output was cut at 150 characters, see full output file for full data
 ```
 
-The full stamped output goes into two temp files per process (`$TMPDIR`, else `/tmp`, on posix. The user temp dir on windows) for the lifetime of the server: `${tmpdir}/llmkit-proc-XXXXXX.stdout` holds stdout, `${tmpdir}/llmkit-proc-XXXXXX.stderr` holds stderr, sharing one random stem. Once more than six lines exist, or any quoted line was cut, the reply names them:
+The full stamped output goes into two temp files per process (`$TMPDIR`, else `/tmp`, on posix. The user temp dir on windows) for the lifetime of the server: `${tmpdir}/llmkit-proc-XXXXXX.stdout` holds stdout, `${tmpdir}/llmkit-proc-XXXXXX.stderr` holds stderr, sharing one random stem. Once more than ten lines exist, or any quoted line was cut, the reply names them:
 
 ```
 Process output available in ${stdout path} (currently ${n} lines) and ${stderr path} (currently ${m} lines). Use file_read to get content.

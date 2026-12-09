@@ -22,17 +22,17 @@
    but partial-line interleave at the boundary is accepted), a detached
    reader stamps each line "HH:MM:SS: " per source pipe, appends it to
    the stream's temp file and rotates
-   a three-line tail. On posix a plain single command with no shell
+   a five-line tail. On posix a plain single command with no shell
    syntax, whose first word resolves to an executable file, is
    executed directly (execvp) with no temp script and no repeat
    line; everything else goes through the shell script as before.
-   The reply quotes at most three leading and three trailing lines,
+   The reply quotes at most five leading and five trailing lines,
    each cut at 150 bytes (utf-8 safe) with a note. */
 
 #define BM_PROC_WAIT_MS 120000 /* process_exec completion wait */
 #define BM_PROC_WAIT_MAX_S 600 /* process_wait timeout ceiling, seconds */
-#define BM_PROC_TAIL 3         /* lines quoted in the reply */
-#define BM_PROC_HEAD 3         /* leading lines quoted in the reply */
+#define BM_PROC_TAIL 5         /* lines quoted in the reply */
+#define BM_PROC_HEAD 5         /* leading lines quoted in the reply */
 #define BM_PROC_QUOTE 150      /* bytes of a quoted line before a cut */
 #define BM_PROC_LINE_CAP 65536 /* one line's byte cap (newline floods) */
 
@@ -782,7 +782,7 @@ static void proc_report(buf_t *out, proc_rec_t *p) {
     } else {
         buf_appendf(out, "PID %ld is still running.\n", p->pid);
     }
-    buf_append_str(out, "First and last three output lines:\n");
+    buf_append_str(out, "First and last five output lines:\n");
     bool cut = false;
     for (int i = 0; i < p->nhead; i++) {
         proc_quote(out, p->head[i], &cut);
