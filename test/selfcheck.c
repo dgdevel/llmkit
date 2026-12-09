@@ -5898,7 +5898,8 @@ static void test_repl(void) {
         repl_opts_t ho = { .default_prompt = prompt_system_prompts_agent,
                            .builtin_mcp = true,
                            .agents_md = true,
-                           .helper_tool = true };
+                           .helper_tool = true,
+                           .max_tool_rounds = -1 };
 
         /* /helper-model: pick gpt-5.2 - the session's llm stays */
         g_factory_wire = fwire_new(turns, 2);
@@ -6555,7 +6556,8 @@ static void test_agent(void) {
 
         repl_opts_t brief = { .default_prompt = prompt_system_prompts_agent,
                               .builtin_mcp = true,
-                              .agents_md = true };
+                              .agents_md = true,
+                              .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 2);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_opt_ft(&c, &brief, "q\n", 2);
@@ -6580,7 +6582,8 @@ static void test_agent(void) {
         repl_opts_t full = { .default_prompt = prompt_system_prompts_agent,
                              .builtin_mcp = true,
                              .agents_md = true,
-                             .full_tools = true };
+                             .full_tools = true,
+                             .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 2);
         repl_cfg(&c, PROTO_OPENAI);
         r = repl_session_opt_ft(&c, &full, "q\n", 2);
@@ -6637,7 +6640,8 @@ static void test_agent(void) {
             repl_opts_t brief2 = { .default_prompt =
                                           prompt_system_prompts_agent,
                                   .builtin_mcp = true,
-                                  .agents_md = true };
+                                  .agents_md = true,
+                                  .max_tool_rounds = -1 };
             g_factory_wire = fwire_new(turns, 2);
             repl_cfg(&c, PROTO_OPENAI);
             repl_out_t r = repl_session_opt_ft(&c, &brief2, "q\n", 2);
@@ -6694,7 +6698,8 @@ static void test_agent(void) {
             repl_opts_t brief3 = { .default_prompt =
                                           prompt_system_prompts_agent,
                                   .builtin_mcp = true,
-                                  .agents_md = true };
+                                  .agents_md = true,
+                                  .max_tool_rounds = -1 };
             g_factory_wire = fwire_new(turns, 2);
             repl_cfg(&c, PROTO_OPENAI);
             repl_out_t r = repl_session_opt_ft(&c, &brief3, "q\n", 2);
@@ -6760,7 +6765,8 @@ static void test_agent(void) {
                               .builtin_mcp = true,
                               .agents_md = true,
                               .quiet_think = true,
-                              .trim_args = true };
+                              .trim_args = true,
+                              .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 3);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_opt_ft(&c, &quiet, "q\n", 2);
@@ -6797,7 +6803,8 @@ static void test_agent(void) {
         repl_opts_t loud = { .default_prompt = prompt_system_prompts_agent,
                              .builtin_mcp = true,
                              .agents_md = true,
-                             .full_tools = true };
+                             .full_tools = true,
+                             .max_tool_rounds = -1 };
         g_ftools.pos = 0; /* rerun the same script */
         g_factory_wire = fwire_new(turns, 3);
         repl_cfg(&c, PROTO_OPENAI);
@@ -6961,7 +6968,8 @@ static void test_agent(void) {
         repl_opts_t o = { .default_prompt = prompt_system_prompts_agent,
                           .builtin_mcp = true,
                           .agents_md = true,
-                          .user_md = true };
+                          .user_md = true,
+                          .max_tool_rounds = -1 };
         check(chdir("/tmp/llmkit-test-agent/empty") == 0,
               "agent: chdir to the clean dir");
         g_factory_wire = fwire_new(turns, 1);
@@ -7482,7 +7490,8 @@ static void test_agent(void) {
         repl_opts_t o = { .default_prompt = prompt_system_prompts_agent,
                           .builtin_mcp = true,
                           .agents_md = true,
-                          .helper_tool = true };
+                          .helper_tool = true,
+                          .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 1);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_opt(&c, &o, "hi\n", 3);
@@ -7507,7 +7516,8 @@ static void test_agent(void) {
         repl_opts_t o = { .default_prompt = prompt_system_prompts_agent,
                           .builtin_mcp = true,
                           .agents_md = true,
-                          .deepwiki_tool = true };
+                          .deepwiki_tool = true,
+                          .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 1);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_opt(&c, &o, "hi\n", 3);
@@ -7545,7 +7555,8 @@ static void test_agent(void) {
         repl_opts_t o = { .default_prompt = prompt_system_prompts_agent,
                           .builtin_mcp = true,
                           .agents_md = true,
-                          .deepwiki_tool = true };
+                          .deepwiki_tool = true,
+                          .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 1);
         repl_out_t r = repl_session_opt(&c, &o, "hi\n", 3);
         check(r.rc == EXIT_OK, "deepwiki: skip session exits 0");
@@ -7578,7 +7589,8 @@ static void test_agent(void) {
                   "false}"},
               .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
         };
-        repl_opts_t o = { .store = "/tmp/llmkit-test-agent/store.jsonl" };
+        repl_opts_t o = { .store = "/tmp/llmkit-test-agent/store.jsonl",
+                          .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 3);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_opt(&c, &o, "one\ntwo\n", 7);
@@ -7710,7 +7722,8 @@ static void test_agent(void) {
 
         /* ---- a malformed store is the invalid_record tier ---- */
         write_file("/tmp/llmkit-test-agent/bad.jsonl", "{\"type\":\"user\"");
-        repl_opts_t bad = { .store = "/tmp/llmkit-test-agent/bad.jsonl" };
+        repl_opts_t bad = { .store = "/tmp/llmkit-test-agent/bad.jsonl",
+                            .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 3);
         repl_cfg(&c, PROTO_OPENAI);
         r = repl_session_opt(&c, &bad, "hi\n", 3);
@@ -7727,7 +7740,8 @@ static void test_agent(void) {
         g_factory_wire = NULL;
 
         /* ---- a store that cannot be opened is the io tier ---- */
-        repl_opts_t dir = { .store = "/tmp/llmkit-test-agent" };
+        repl_opts_t dir = { .store = "/tmp/llmkit-test-agent",
+                            .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(turns, 3);
         repl_cfg(&c, PROTO_OPENAI);
         r = repl_session_opt(&c, &dir, "hi\n", 3);
@@ -7758,7 +7772,7 @@ static void test_agent(void) {
         ftool_t ttools[] = { { .tool = "files_search", .text = "big reply",
                                .rc = 0 } };
         g_ftools = (ftool_script_t){ ttools, 1, 0 };
-        repl_opts_t co = { .store = spath };
+        repl_opts_t co = { .store = spath, .max_tool_rounds = -1 };
         g_factory_wire = fwire_new(tturns, 2);
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t cr = repl_session_opt_ft(&c, &co, "hi\n", 3);
@@ -8743,7 +8757,8 @@ static void test_plugins(void) {
         repl_opts_t ro = { .default_prompt = prompt_system_prompts_repl,
                            .plugin_cmds = cmd,
                            .plugin_timeout = 10.0,
-                           .plugin_deny_default = true };
+                           .plugin_deny_default = true,
+                           .max_tool_rounds = -1 };
         call_cfg_t c;
         repl_cfg(&c, PROTO_OPENAI);
         plugins_t *pl = plugins_new(10.0, true);

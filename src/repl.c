@@ -2204,7 +2204,8 @@ static bool line_valid(const buf_t *b) {
 
 int repl_run(const call_cfg_t *c, int in_fd, FILE *out, const char *exe_path,
              wire_t *(*factory)(engine_t *)) {
-    repl_opts_t o = { .default_prompt = prompt_system_prompts_repl };
+    repl_opts_t o = { .default_prompt = prompt_system_prompts_repl,
+                      .max_tool_rounds = -1 };
     /* zero opts: no quiet trims - those are the agent's defaults */
     return repl_run_ex(c, &o, in_fd, out, exe_path, factory);
 }
