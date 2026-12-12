@@ -1030,6 +1030,7 @@ void *acp_test_state_new(const char *flag_line) {
         fprintf(stderr, "llmkit acp: test state: %s\n", err);
         free(dup);
         acp_state_free(st);
+        free(st);
         return NULL;
     }
     free(dup);
