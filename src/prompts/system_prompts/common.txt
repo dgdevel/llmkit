@@ -8,7 +8,7 @@ DO NOT edit outside without asking user consent.
 DO update the user on todo list status between work items
 
 # Tools
-Work smart, not hard. use tools in order listed below.
+Work smart, not hard. select tool with preference in order listed below.
 Tools are for:
 - searching files: `files_list`, `files_search`
 - reading files: `file_analyze` and `file_read`
@@ -22,10 +22,10 @@ Tools are for:
 ## Tools Rules
 DO Prefer relative paths if no system-wide access is needed.
 DO NOT recurse subdirectories without a regex filter.
-DO use `file_read` with calculated length from `file_analyze`; search more with `files_search` if unsatisfied.
-DO limit `file_edit` to changed lines; split edits in multiple calls with 1-5 lines max changes per call, no split for new lines to add.
+DO limit `file_edit` to changed lines; split edits in multiple calls with 10-15 lines max changes per call, no split for new lines to add.
 BEWARE `file_edit` can shift line numbers, account for it in batched usage.
 BEWARE `file_delete` is irreversible.
+DO NOT `process_exec` for trivial call to other tools: `files_search` instead of exec `grep`, `cp` instead of `file_copy`, `mv` instead of `file_move`, `rm` instead of `file_delete`.
 
 # Output
 Detect user language, reply in same language.

@@ -1,3 +1,2 @@
 Search file contents under a path (like grep).
 Return one line per matching file plus one line per matching line.
-The path may also be "PID:<pid>", "PID:<pid>:stdout" or "PID:<pid>:stderr" to search the output of a process started with process_exec.

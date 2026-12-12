@@ -1,1 +1,2 @@
-The output prefixes each line with its 1-based line number as "$line_number: $line_content". offset is the 0-based index of the first line to return, the same number of lines is skipped from the start of the file. Positive length returns that many lines; negative length returns the last |length| lines of the file starting offset lines into that tail window (offset 0, length -5 = tail -n 5). A path of the form "PID:<pid>", "PID:<pid>:stdout" or "PID:<pid>:stderr" reads the stdout/stderr temp file of a process started with process_exec.
+The output prefixes each line with its 1-based line number as "$line_number: $line_content".
+A path of the form "PID:<pid>", "PID:<pid>:stdout" or "PID:<pid>:stderr" reads the stdout/stderr temp file of a process started with process_exec.
