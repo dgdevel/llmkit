@@ -1,6 +1,6 @@
 /* builtin.c - llmkit builtin-mcp: a stdio mcp server offering generic-use
    tools (web search/fetch, file list/search/read/create/edit/copy/move/
-   delete/analyze, process exec/status, skills search/read). No config: `llmkit builtin-mcp`
+   delete/analyze, process exec/status, skills search/read, now, calc). No config: `llmkit builtin-mcp`
    serves json-rpc on stdin/stdout; `--brave-key <token>` routes web_search
    through brave's search api instead of duckduckgo. Tool and argument descriptions live
    in src/prompts/mcp/<tool>/description.txt and .../arguments/<arg>.txt,
@@ -129,6 +129,9 @@ static const arg_def_t ARGS_skills_read[] = {
 static const arg_def_t ARGS_now[] = {
     {NULL, NULL, NULL, false},
 };
+static const arg_def_t ARGS_calc[] = {
+    {"expression", "string", prompt_mcp_calc_arguments_expression, true},
+};
 
 static const tool_def_t TOOLS[] = {
     {"web_search", prompt_mcp_web_search_description, ARGS_web_search, 1},
@@ -157,6 +160,7 @@ static const tool_def_t TOOLS[] = {
      1},
     {"skills_read", prompt_mcp_skills_read_description, ARGS_skills_read, 1},
     {"now", prompt_mcp_now_description, ARGS_now, 0},
+    {"calc", prompt_mcp_calc_description, ARGS_calc, 1},
 };
 enum { TOOLS_N = sizeof TOOLS / sizeof TOOLS[0] };
 
@@ -220,6 +224,8 @@ void tool_skills_search(const cJSON *args, buf_t *out, bool *is_error);
 void tool_skills_read(const cJSON *args, buf_t *out, bool *is_error);
 /* src/builtin/now.c */
 void tool_now(const cJSON *args, buf_t *out, bool *is_error);
+/* src/builtin/calc.c */
+void tool_calc(const cJSON *args, buf_t *out, bool *is_error);
 
 static const tool_fn TOOL_FNS[TOOLS_N] = {
     tool_web_search, tool_web_fetch, tool_download, tool_files_list,
@@ -230,6 +236,7 @@ static const tool_fn TOOL_FNS[TOOLS_N] = {
     tool_process_send_signal,
     tool_skills_search, tool_skills_read,
     tool_now,
+    tool_calc,
 };
 
 /* ================= json-rpc handler ================= */

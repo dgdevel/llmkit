@@ -2634,18 +2634,19 @@ static void test_builtin(void) {
             ? cJSON_GetObjectItemCaseSensitive(
                   cJSON_GetObjectItemCaseSensitive(r, "result"), "tools")
             : NULL;
-        check(cJSON_IsArray(tools) && cJSON_GetArraySize(tools) == 19,
-              "builtin: nineteen tools listed");
-        const char *want[19] = {
+        check(cJSON_IsArray(tools) && cJSON_GetArraySize(tools) == 20,
+              "builtin: twenty tools listed");
+        const char *want[20] = {
             "web_search",     "web_fetch",      "download",
             "files_list",     "files_search",   "file_read",
             "file_create",    "file_edit",      "file_delete",
             "file_copy",      "file_move",      "file_analyze",
             "process_exec",   "process_status", "process_wait",
-            "process_send_signal", "skills_search", "skills_read", "now" };
+            "process_send_signal", "skills_search", "skills_read", "now",
+            "calc" };
         bool names_ok = true, descs_set = true, args_set = true;
         if (cJSON_IsArray(tools))
-            for (int i = 0; i < 19; i++) {
+            for (int i = 0; i < 20; i++) {
                 const cJSON *t = cJSON_GetArrayItem(tools, i);
                 const cJSON *nm = cJSON_GetObjectItemCaseSensitive(t, "name");
                 if (!cJSON_IsString(nm) || strcmp(nm->valuestring, want[i]))
@@ -2705,7 +2706,7 @@ static void test_builtin(void) {
             ? cJSON_GetObjectItemCaseSensitive(
                   cJSON_GetObjectItemCaseSensitive(r, "result"), "tools")
             : NULL;
-        check(cJSON_IsArray(tools) && cJSON_GetArraySize(tools) == 13,
+        check(cJSON_IsArray(tools) && cJSON_GetArraySize(tools) == 14,
               "builtin: read-only hides the six writing tools");
         bool has_create = false, has_download = false,
              has_read = false, has_list = false;
@@ -4137,6 +4138,114 @@ static void test_builtin(void) {
         else
             unsetenv("TZ");
         tzset();
+    }
+
+    /* calc: precedence, parens, unary minus, the functions, and the
+       error shapes (position-tagged text + isError) */
+    {
+        bool ie = true;
+        /* exact integers print bare */
+        char *t = bc_call("calc", "{\"expression\":\"2+3*4\"}", &ie);
+        check(!ie && t && !strcmp(t, "14"), "builtin: calc * binds tighter than +");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"(2+3)*4\"}", &ie);
+        check(!ie && t && !strcmp(t, "20"), "builtin: calc parentheses");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"2*(3+4)/7\"}", &ie);
+        check(!ie && t && !strcmp(t, "2"), "builtin: calc left to right /");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"-(3+2)^2\"}", &ie);
+        check(!ie && t && !strcmp(t, "-25"), "builtin: calc unary minus and ^");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"2^3^2\"}", &ie);
+        check(!ie && t && !strcmp(t, "512"), "builtin: calc ^ is right associative");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"pow(2,10) + nth_root(27,3)\"}", &ie);
+        check(!ie && t && !strcmp(t, "1027"), "builtin: calc pow and nth_root");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"nth_root(-8,3)\"}", &ie);
+        check(!ie && t && !strcmp(t, "-2"), "builtin: calc odd root of a negative");
+        free(t);
+        /* atan(1)*4 = pi to the last bit; log10(1000) = 3 */
+        t = bc_call("calc", "{\"expression\":\"log(1000) + atan(1)*4\"}", &ie);
+        check(!ie && t && !strcmp(t, "6.141592653589793"),
+              "builtin: calc log base 10 and atan");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"asin(1) - acos(0) + tan(0) + cos(0) + sin(0)\"}", &ie);
+        check(!ie && t && !strcmp(t, "1"), "builtin: calc trig identities");
+        free(t);
+        /* the float path: 0.1+0.2 keeps its double, printed shortest */
+        t = bc_call("calc", "{\"expression\":\"0.1+0.2\"}", &ie);
+        check(!ie && t && !strcmp(t, "0.30000000000000004"),
+              "builtin: calc shortest round-trip float");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"1e3*2.5\"}", &ie);
+        check(!ie && t && !strcmp(t, "2500"), "builtin: calc exponent notation");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"ln(1)\"}", &ie);
+        check(!ie && t && !strcmp(t, "0"), "builtin: calc ln(1) is 0");
+        free(t);
+
+        /* errors: position-tagged, isError set */
+        t = bc_call("calc", "{\"expression\":\"1/0\"}", &ie);
+        check(ie && t && !strcmp(t, "calc: division by zero at 3"),
+              "builtin: calc division by zero is an error");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"ln(-1)\"}", &ie);
+        check(ie && t && strstr(t, "calc: ln: argument must be positive"),
+              "builtin: calc ln of a negative is an error");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"asin(2)\"}", &ie);
+        check(ie && t && strstr(t, "out of [-1, 1]"),
+              "builtin: calc asin domain error");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"nth_root(4,2,3)\"}", &ie);
+        check(ie && t, "builtin: calc three arguments rejected");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"pow(2)\"}", &ie);
+        check(ie && t && strstr(t, "needs 2 arguments"),
+              "builtin: calc pow arity checked");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"sinc(1)\"}", &ie);
+        check(ie && t && strstr(t, "unknown function 'sinc'"),
+              "builtin: calc unknown function");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"2+*3\"}", &ie);
+        check(ie && t && strstr(t, "unexpected character '*'"),
+              "builtin: calc syntax error");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"sin(1.5\"}", &ie);
+        check(ie && t && strstr(t, "expected ')'"),
+              "builtin: calc unclosed parenthesis");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"3 4\"}", &ie);
+        check(ie && t && strstr(t, "unexpected trailing input"),
+              "builtin: calc trailing input");
+        free(t);
+        t = bc_call("calc", "{\"expression\":\"\"}", &ie);
+        check(ie && t && strstr(t, "unexpected end"),
+              "builtin: calc empty expression");
+        free(t);
+        t = bc_call("calc", "{}", &ie);
+        check(ie && t && strstr(t, "missing required argument 'expression'"),
+              "builtin: calc missing argument");
+        free(t);
+        /* nesting cap: deep input errors out instead of smashing the
+           stack (200 levels, far past any real expression) */
+        {
+            static char deep[512];
+            int n = 0;
+            n += snprintf(deep + n, sizeof deep - n, "%s",
+                          "{\"expression\":\"");
+            for (int i = 0; i < 210; i++) deep[n++] = '(';
+            deep[n++] = '1';
+            for (int i = 0; i < 210; i++) deep[n++] = ')';
+            snprintf(deep + n, sizeof deep - n, "\"}");
+            t = bc_call("calc", deep, &ie);
+            check(ie && t && strstr(t, "nested too deeply"),
+                  "builtin: calc nesting cap");
+            free(t);
+        }
     }
 
     /* duckduckgo parser on a canned results page */

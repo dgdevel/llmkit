@@ -24,7 +24,7 @@ This document gives context and instructions for agents that work on the `llmkit
     - `builtin.c` + `builtin/`: the `llmkit builtin-mcp` server. `builtin.c`
       holds the tool table and the json-rpc dispatch. `builtin/` has one file
       per tool family (`files.c`, `analyze.c`, `process.c`, `web.c`,
-      `skills.c`) plus shared helpers (`util.c`, `internal.h`).
+      `skills.c`, `now.c`, `calc.c`) plus shared helpers (`util.c`, `internal.h`).
     - `call.c`, `models.c`, `repl.c`, `mcprepl.c`, `pretty.c`: the command
       front-ends (one-off call, models listing, interactive repl, mcp
       console, transcript rendering and the `compaction` conversation filter).

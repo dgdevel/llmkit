@@ -1,0 +1,1 @@
+Evaluate a math expression: numbers (int or float), + - * /, parentheses, and the functions pow(x,y), nth_root(x,n), sin, asin, cos, acos, tan, atan, ln (natural log), log (base 10). Angles in radians.

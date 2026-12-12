@@ -10,7 +10,7 @@ CFLAGS  += $(EXTRA_CFLAGS)
 # json parser: system libcjson by default; distro packaging links a pinned
 # static build instead (make CJSON=/tmp/cj/libcjson.a EXTRA_CFLAGS=-I/tmp/cj/include)
 CJSON    = -lcjson
-LDLIBS   = $(CJSON) -lcurl -pthread
+LDLIBS   = $(CJSON) -lcurl -lm -pthread
 
 # release builds stamp the version into the binary (tools/stage.sh)
 ifneq ($(VERSION),)
@@ -22,7 +22,7 @@ SRC  = src/buf.c src/sse.c src/platform.c src/jsonl.c src/jstream.c src/wire_ope
        src/proxy.c \
        src/builtin.c src/builtin/util.c src/builtin/files.c \
        src/builtin/web.c src/builtin/analyze.c src/builtin/process.c \
-       src/builtin/skills.c src/builtin/now.c \
+       src/builtin/skills.c src/builtin/now.c src/builtin/calc.c \
        src/crash_report.c \
        src/call.c src/models.c src/editor.c src/repl.c src/acp.c src/mcprepl.c \
        src/update.c \
