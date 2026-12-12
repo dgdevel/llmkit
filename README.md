@@ -112,6 +112,7 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--verbose`, `--conversation-store <file>`, `--no-helper`: Agent-specific options for logging, persistence, and subagent control.
 - `--no-deepwiki`: Disable the bundled DeepWiki MCP server.
 - `--read-only`: (Agent only) Hide the file-writing built-in tools.
+- `--brave-key <token>`: (Agent only) Search through the Brave Search API instead of duckduckgo (the built-in `web_search` tool; also a `llmkit builtin-mcp` flag).
 - `--plugin '<command>'`: (repl, agent) Attach a stdio json-rpc conversation plugin - repeatable, evaluation in flag order. `--plugin-timeout <sec>` and `--plugin-timeout-default allow|deny` tune failure handling. See [docs/plugins.md](docs/plugins.md).
 
 ### MCP-REPL Flags

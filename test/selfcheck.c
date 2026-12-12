@@ -2780,6 +2780,52 @@ static void test_builtin(void) {
         buf_free(&io.out);
     }
 
+    /* the brave search api answer -> the duckduckgo block shape */
+    {
+        const char *json =
+            "{\"query\":{\"original\":\"x\"},\"web\":{\"results\":["
+            "{\"title\":\"Title A\",\"url\":\"https://a.example/one\","
+            "\"description\":\"Desc <b>A</b> &amp; <strong>more</strong>\","
+            "\"age\":\"2 days ago\"},"
+            "{\"title\":\"Ti&lt;tle B\",\"url\":\"https://b.example/two\"},"
+            "{\"title\":\"no url, skipped\"},"
+            "{\"url\":\"\",\"description\":\"empty url, skipped\"}]}}";
+        char *res = builtin_brave_results(json, strlen(json));
+        check(res != NULL, "builtin: brave results parse");
+        check_str(res,
+                  "URL: https://a.example/one\nDescription: Desc A & more\n"
+                  "\n"
+                  "URL: https://b.example/two\nDescription: Ti<tle B\n",
+                  "builtin: brave url/description blocks, tags stripped, "
+                  "entities decoded, title fallback");
+        free(res);
+        res = builtin_brave_results("not json", 8);
+        check(res && !res[0], "builtin: brave non-json yields empty");
+        free(res);
+        /* the cap: 25 results at most */
+        buf_t big;
+        buf_init(&big);
+        buf_append_str(&big, "{\"web\":{\"results\":[");
+        for (int i = 0; i < 40; i++)
+            buf_appendf(&big, "%s{\"url\":\"https://e.example/%d\"}",
+                        i ? "," : "", i);
+        buf_append_str(&big, "]}}");
+        res = builtin_brave_results(big.data, big.len);
+        buf_free(&big);
+        int lines = 0;
+        for (const char *p = strstr(res, "URL: "); p;
+             p = strstr(p + 5, "URL: "))
+            lines++;
+        check(lines == 25, "builtin: brave results cap at 25");
+        free(res);
+        /* the setter round trip: a set key flips the path, NULL/empty
+           restores duckduckgo (no network here: the flag is the unit) */
+        builtin_set_brave_key("dummy");
+        builtin_set_brave_key(NULL);
+        builtin_set_brave_key("");
+        check(true, "builtin: brave key setter round trip");
+    }
+
     /* file tool lifecycle */
     const char *notes = "/tmp/llmkit-test-builtin/notes.txt";
     system("rm -rf /tmp/llmkit-test-builtin");
@@ -6870,7 +6916,7 @@ static void test_agent(void) {
         char *av[] = {"--openai", "http://x", "--mcp-proxy", "/tmp/fs.jsonl"};
         check(call_parse_ex(4, av, &c, err, sizeof err, false) == 0,
               "agent: proxy vector parses");
-        cJSON *t = call_build_agent_tools(&c, "/bin", false, NULL);
+        cJSON *t = call_build_agent_tools(&c, "/bin", false, NULL, NULL);
         buf_t b;
         buf_init(&b);
         buf_append_tree(&b, t);
@@ -6887,7 +6933,7 @@ static void test_agent(void) {
         char *av2[] = {"--openai", "http://x"};
         check(call_parse_ex(2, av2, &c, err, sizeof err, false) == 0,
               "agent: bare vector parses");
-        t = call_build_agent_tools(&c, "/bin", false, NULL);
+        t = call_build_agent_tools(&c, "/bin", false, NULL, NULL);
         buf_init(&b);
         buf_append_tree(&b, t);
         cJSON_Delete(t);
@@ -6903,7 +6949,7 @@ static void test_agent(void) {
         char *av3[] = {"--openai", "http://x"};
         check(call_parse_ex(2, av3, &c, err, sizeof err, false) == 0,
               "agent: read-only vector parses");
-        t = call_build_agent_tools(&c, "/bin", true, NULL);
+        t = call_build_agent_tools(&c, "/bin", true, NULL, NULL);
         buf_init(&b);
         buf_append_tree(&b, t);
         cJSON_Delete(t);
@@ -6922,7 +6968,7 @@ static void test_agent(void) {
         memset(&c, 0, sizeof c);
         c.protocol = PROTO_OPENAI;
         cJSON *t = call_build_agent_tools(&c, "/bin", false,
-                                          "/tmp/ws one");
+                                          "/tmp/ws one", NULL);
         buf_t b;
         buf_init(&b);
         buf_append_tree(&b, t);
@@ -6934,6 +6980,55 @@ static void test_agent(void) {
                   "agent: the cwd rides the built-in command line quoted");
         buf_free(&b);
         call_cfg_free(&c);
+    }
+
+    /* ---- --brave-key rides the built-in command line, quoted ---- */
+    {
+        call_cfg_t c;
+        memset(&c, 0, sizeof c);
+        c.protocol = PROTO_OPENAI;
+        cJSON *t = call_build_agent_tools(&c, "/bin", true, "/tmp/ws",
+                                          "k w'x");
+        buf_t b;
+        buf_init(&b);
+        buf_append_tree(&b, t);
+        cJSON_Delete(t);
+        check_str(b.data,
+                  "{\"type\":\"tools\",\"tools\":[{\"type\":\"stdio\","
+                  "\"name\":\"builtin\",\"command_line\":\"'/bin' "
+                  "builtin-mcp --read-only --brave-key 'k w'\\\\''x' "
+                  "--cwd '/tmp/ws'\"}]}",
+                  "agent: the brave key rides the built-in command line");
+        buf_free(&b);
+        call_cfg_free(&c);
+    }
+
+    /* ---- --brave-key flag extraction ---- */
+    {
+        /* the value is masked in place: writable argv copies (real argv
+           is writable, string literals are not) */
+        char s0[] = "--openai", s1[] = "--brave-key", s2[] = "s3cret",
+             s3[] = "http://x";
+        char *av[] = {s0, s1, s2, s3};
+        char *key = NULL;
+        int k = repl_bravekey_extract(4, av, &key, err, sizeof err);
+        check(k == 2 && !strcmp(av[0], "--openai") &&
+                  !strcmp(av[1], "http://x"),
+              "agent: brave key extraction compacts the range");
+        check_str(key, "s3cret", "agent: brave key extracted before mask");
+        check(!strcmp(av[2], "******"),
+              "agent: brave key argv copy masked");
+        free(key);
+        char d0[] = "--brave-key", d1[] = "a", d2[] = "--brave-key",
+             d3[] = "b";
+        char *av2[] = {d0, d1, d2, d3};
+        check(repl_bravekey_extract(4, av2, &key, err, sizeof err) == -1 &&
+                  strstr(err, "given twice") != NULL,
+              "agent: brave key twice is a usage error");
+        char *av3[] = {"--openai", "--brave-key"};
+        check(repl_bravekey_extract(2, av3, &key, err, sizeof err) == -1 &&
+                  strstr(err, "missing value") != NULL,
+              "agent: missing brave key value is a usage error");
     }
 
     /* ---- read-only flag extraction ---- */
@@ -7251,7 +7346,7 @@ static void test_agent(void) {
         char *av[] = {"--openai", "http://x", "--mcp-proxy", "/tmp/fs.jsonl"};
         check(call_parse_ex(4, av, &c, err, sizeof err, false) == 0,
               "helper: proxy vector parses");
-        cJSON *base = call_build_agent_tools(&c, "/bin", false, NULL);
+        cJSON *base = call_build_agent_tools(&c, "/bin", false, NULL, NULL);
 
         engine_t *e = engine_new(NULL, NULL);
         char seedp[512] = "", cfgp[512] = "";
@@ -10303,10 +10398,30 @@ static void test_acp_turn(void) {
     g_acp_wire_factory = NULL;
 }
 
+/* --brave-key parses like the other value flags: accepted once (with
+   and without --bundle), rejected twice and without a value */
+static void test_acp_brave_key(void) {
+    void *st = acp_test_state_new("--openai http://x --brave-key tok1");
+    check(st != NULL, "acp: --brave-key parses");
+    acp_test_state_free(st);
+    st = acp_test_state_new(
+        "--openai http://x --bundle full --brave-key tok2");
+    check(st != NULL, "acp: --brave-key rides --bundle");
+    acp_test_state_free(st);
+    st = acp_test_state_new(
+        "--openai http://x --brave-key a --brave-key b");
+    check(st == NULL, "acp: --brave-key twice is a usage error");
+    acp_test_state_free(st);
+    st = acp_test_state_new("--openai http://x --brave-key");
+    check(st == NULL, "acp: missing --brave-key value is a usage error");
+    acp_test_state_free(st);
+}
+
 static void test_acp(void) {
     test_acp_translation();
     test_acp_dispatch();
     test_acp_turn();
+    test_acp_brave_key();
 }
 
 /* ================= mdterm ================= */

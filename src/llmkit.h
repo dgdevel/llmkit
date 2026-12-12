@@ -922,6 +922,9 @@ char *builtin_headstart_listing(void);
 char *builtin_html_to_markdown(const char *html, size_t n);
 /* duckduckgo html results page -> "URL:/Description:" blocks; malloc'd */
 char *builtin_ddg_results(const char *html, size_t n);
+/* brave search api json answer -> the same "URL:/Description:" blocks;
+   malloc'd ("" when no result carries a url) */
+char *builtin_brave_results(const char *json, size_t n);
 /* the json-rpc method handler of `llmkit builtin-mcp` (selfcheck); ctx is
    ignored */
 int builtin_handle(void *ctx, const char *method, cJSON *params, cJSON *id,
@@ -932,6 +935,9 @@ void builtin_set_read_only(bool ro);
 /* the directory the tool calls resolve relative paths against (the
    acp server's per-session children); NULL = inherit the spawner's */
 void builtin_set_cwd(const char *cwd);
+/* --brave-key: web_search goes through brave's search api instead of
+   duckduckgo; NULL/empty = duckduckgo (process-local, like read-only) */
+void builtin_set_brave_key(const char *key);
 /* run one builtin tool in-process (the agent's file_read enrichment
    runs file_analyze this way): name and json arguments as the
    tools/call request carries them. returns the malloc'd text payload,
@@ -977,9 +983,12 @@ cJSON *call_build_llm(const call_cfg_t *c);
 cJSON *call_build_system(const call_cfg_t *c); /* NULL when absent */
 cJSON *call_build_tools(const call_cfg_t *c, const char *exe_path); /* NULL */
 /* call_build_tools plus the built-in server (`llmkit builtin-mcp` on
-   stdio, name "builtin") appended - the agent surface's one record */
+   stdio, name "builtin") appended - the agent surface's one record.
+   read_only: the --read-only spawn flag; cwd: the child's workspace
+   (NULL = inherit); brave_key: the --brave-key value (NULL = none) */
 cJSON *call_build_agent_tools(const call_cfg_t *c, const char *exe_path,
-                              bool read_only, const char *cwd);
+                              bool read_only, const char *cwd,
+                              const char *brave_key);
 cJSON *call_build_user(const char *prompt);
 /* user record with text block first, then image blocks in flag order;
    NULL + err on image load failure */
@@ -1150,6 +1159,9 @@ typedef struct repl_opts {
     bool read_only;            /* agent --read-only: spawn the built-in
                                    server with its file-writing tools
                                    hidden */
+    const char *brave_key;     /* agent --brave-key: the built-in server
+                                   searches through brave's api instead
+                                   of duckduckgo; NULL = duckduckgo */
     bool end_turn_bell;        /* ring the terminal bell when the llm
                                    ends a turn */
     const char *end_turn_command; /* shell command run when the llm ends
@@ -1197,6 +1209,12 @@ int repl_helperopts_extract(int argc, char **argv, const char **model,
                             const char **effort, char *err, size_t errsz);
 /* the same for --read-only */
 int repl_readonly_extract(int argc, char **argv, char *err, size_t errsz);
+/* pull --brave-key <token> out of the agent flag range, in place; the
+   value is dup'd (*key_out, caller frees; NULL when absent) and the
+   argv copy masked. returns the compacted flag count, or -1 with err
+   filled */
+int repl_bravekey_extract(int argc, char **argv, char **key_out,
+                          char *err, size_t errsz);
 /* pull --bell (seen when *bell_out) and --end-turn-command <cmd>
    (NULL when absent; owned by argv) out of the repl/agent flag range,
    in place; returns the compacted flag count, or -1 with err filled */

@@ -2376,7 +2376,8 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
         /* the built-in server rides the proxies' tools record: one
            record owns the whole server set (engine_apply replaces) */
         cJSON *tools = call_build_agent_tools(&cfg, exe_path,
-                                              o->read_only, NULL);
+                                              o->read_only, NULL,
+                                              o->brave_key);
         char *m = validate_tools(tools);
         if (m) {
             engine_emit_record(e, rec_error(EC_INVALID_RECORD, m, true));
@@ -2908,6 +2909,40 @@ int repl_readonly_extract(int argc, char **argv, char *err, size_t errsz) {
     return seen ? 1 : 0;
 }
 
+/* pull --brave-key <token> out of the agent flag range, in place; the
+   value is dup'd (*key_out, caller frees; NULL when absent). returns
+   the compacted count, or -1 with err filled. the argv copy is masked
+   in place (ps/htop) once dup'd */
+int repl_bravekey_extract(int argc, char **argv, char **key_out,
+                          char *err, size_t errsz) {
+    int n = 0;
+    *key_out = NULL;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--brave-key")) {
+            if (*key_out) {
+                free(*key_out);
+                *key_out = NULL;
+                snprintf(err, errsz, "--brave-key given twice");
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for --brave-key");
+                return -1;
+            }
+            *key_out = strdup(argv[i + 1]);
+            if (!*key_out) {
+                snprintf(err, errsz, "out of memory");
+                return -1;
+            }
+            argv_mask_secret("--key", argv[i + 1]);
+            i++;
+            continue;
+        }
+        argv[n++] = argv[i];
+    }
+    return n;
+}
+
 /* pull --bell and --end-turn-command <cmd> out of the repl/agent flag
    range, in place; both share the one pass (a range holds both at most
    once each). returns the compacted count, or -1 with err filled */
@@ -3112,7 +3147,8 @@ static void agent_usage(FILE *out) {
           "                [--helper-model <name>] "
           "[--helper-reasoning-effort <value>]\n"
           "                [--no-deepwiki] [--read-only] [--vision] [--bell]\n"
-          "                [--plugin <command>]... "
+          "                [--brave-key <token>] "
+          "[--plugin <command>]... "
           "[--plugin-timeout <sec>]\n"
           "                [--max-tool-rounds <n>] "
           "[--plugin-timeout-default allow|deny] "
@@ -3127,6 +3163,7 @@ int cmd_agent_repl(int argc, char **argv) {
     signals_init(); /* SIGINT is an input control here, as in repl */
     char err[256] = "";
     const char *store = NULL;
+    char *brave_key = NULL;
     const char *endcmd = NULL;
     const char *helper_model = NULL, *helper_effort = NULL;
     char *plugin_cmds = NULL;
@@ -3137,13 +3174,19 @@ int cmd_agent_repl(int argc, char **argv) {
     call_cfg_t c;
     int n = repl_store_extract(argc - 2, argv + 2, &store, err, sizeof err);
     if (n >= 0) {
+        int bk = repl_bravekey_extract(n, argv + 2, &brave_key, err,
+                                       sizeof err);
+        if (bk < 0)
+            n = -1;
+        else {
+        n = bk;
         int q = repl_rounds_extract(n, argv + 2, &max_rounds, err,
                                     sizeof err);
         if (q < 0)
             n = -1;
         else {
-        n = q;
-        int g = repl_plugin_extract(n, argv + 2, &plugin_cmds,
+            n = q;
+            int g = repl_plugin_extract(n, argv + 2, &plugin_cmds,
                                     &plugin_timeout, &plugin_deny, err,
                                     sizeof err);
         if (g < 0)
@@ -3219,6 +3262,9 @@ int cmd_agent_repl(int argc, char **argv) {
                                          file-writing tools with
                                          --read-only */
                                       .read_only = r == 1,
+                                      /* the built-in server searches
+                                         brave's api with --brave-key */
+                                      .brave_key = brave_key,
                                       /* the turn-end signal flags */
                                       .end_turn_bell = bell,
                                       .end_turn_command = endcmd,
@@ -3230,6 +3276,7 @@ int cmd_agent_repl(int argc, char **argv) {
                                          NULL);
                     call_cfg_free(&c);
                     free(plugin_cmds);
+                    free(brave_key);
                     return rc;
                 }
             }
@@ -3241,7 +3288,9 @@ int cmd_agent_repl(int argc, char **argv) {
     }
     }
     }
+    }
 free(plugin_cmds);
+free(brave_key);
 fprintf(stderr, "llmkit agent: %s\n", err);
     agent_usage(stderr);
     return EXIT_OUT_OF_CHANNEL;

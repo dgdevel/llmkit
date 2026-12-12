@@ -1,7 +1,8 @@
 /* builtin.c - llmkit builtin-mcp: a stdio mcp server offering generic-use
    tools (web search/fetch, file list/search/read/create/edit/copy/move/
    delete/analyze, process exec/status, skills search/read). No config: `llmkit builtin-mcp`
-   serves json-rpc on stdin/stdout. Tool and argument descriptions live
+   serves json-rpc on stdin/stdout; `--brave-key <token>` routes web_search
+   through brave's search api instead of duckduckgo. Tool and argument descriptions live
    in src/prompts/mcp/<tool>/description.txt and .../arguments/<arg>.txt,
    bundled into the binary at build time by tools/gen-prompts.sh (an
    empty txt is sent as an empty description) - edit the txt files and
@@ -188,6 +189,10 @@ void builtin_set_cwd(const char *cwd) {
     g_builtin_cwd = cwd && *cwd ? strdup(cwd) : NULL;
 }
 
+/* --brave-key <token>: web_search goes through brave's search api
+   instead of duckduckgo (src/builtin/web.c owns the value) */
+void builtin_set_brave_key(const char *key);
+
 /* ================= small utilities ================= */
 
 /* ---- tool entry points (the .c files under src/builtin) ---- */
@@ -356,14 +361,24 @@ int cmd_builtin(int argc, char **argv) {
             if (i + 1 >= argc) {
                 fprintf(stderr,
                         "usage: llmkit builtin-mcp [--read-only] "
-                        "[--cwd <path>]\n");
+                        "[--cwd <path>] [--brave-key <token>]\n");
                 return 1;
             }
             builtin_set_cwd(argv[++i]);
+        } else if (!strcmp(argv[i], "--brave-key")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr,
+                        "usage: llmkit builtin-mcp [--read-only] "
+                        "[--cwd <path>] [--brave-key <token>]\n");
+                return 1;
+            }
+            builtin_set_brave_key(argv[i + 1]);
+            /* the key is copied: hide it from ps/htop */
+            argv_mask_secret("--key", argv[++i]);
         } else {
             fprintf(stderr,
                     "usage: llmkit builtin-mcp [--read-only] "
-                    "[--cwd <path>]\n");
+                    "[--cwd <path>] [--brave-key <token>]\n");
             return 1;
         }
     }

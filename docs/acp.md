@@ -49,6 +49,14 @@ The agent package attached at `session/new`:
   `--system-prompt`), no built-in tools, no deepwiki. `--mcp-proxy`
   configs still apply.
 
+## --brave-key <token>
+
+With a bundle attached, the built-in server's `web_search` goes
+through the [Brave Search API](https://api-dashboard.search.brave.com/)
+instead of the duckduckgo html page: the token rides the child's spawn
+line (`--brave-key`, masked from `ps` once parsed). Without a bundle the
+flag parses but nothing consumes it.
+
 A `--mcp-proxy` server named `deepwiki` wins over the bundled one.
 
 ## Zed

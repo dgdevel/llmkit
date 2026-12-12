@@ -45,6 +45,7 @@ typedef struct acp_cfg {
     char **proxies;                        /* owned config paths */
     size_t nproxies, capproxies;
     int bundle;                            /* ACP_BUNDLE_* */
+    char *brave_key;                       /* owned, NULL = duckduckgo */
 } acp_cfg_t;
 
 static void acp_cfg_free(acp_cfg_t *c) {
@@ -53,6 +54,7 @@ static void acp_cfg_free(acp_cfg_t *c) {
     free(c->model);
     free(c->reasoning_effort);
     free(c->system);
+    free(c->brave_key);
     for (size_t i = 0; i < c->nhdrs; i++) {
         free(c->hdr_names[i]);
         free(c->hdr_values[i]);
@@ -131,7 +133,7 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
     c->bundle = ACP_BUNDLE_NONE;
     bool have_base = false, have_key = false, have_model = false,
          have_system = false, have_effort = false, have_mt = false,
-         have_bundle = false;
+         have_bundle = false, have_brave = false;
 
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -148,7 +150,8 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                    !strcmp(a, "--reasoning-effort") ||
                    !strcmp(a, "--max-tokens") ||
                    !strcmp(a, "--system-prompt") || !strcmp(a, "--header") ||
-                   !strcmp(a, "--mcp-proxy") || !strcmp(a, "--bundle")) {
+                   !strcmp(a, "--mcp-proxy") || !strcmp(a, "--bundle") ||
+                   !strcmp(a, "--brave-key")) {
             if (i + 1 >= argc) {
                 usage_err(err, errsz, "missing value for %s", a);
                 goto fail;
@@ -184,6 +187,10 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                 c->max_tokens = n;
             } else if (!strcmp(a, "--system-prompt")) {
                 if (set_str_once(a, v, &c->system, &have_system, err, errsz))
+                    goto fail;
+            } else if (!strcmp(a, "--brave-key")) {
+                if (set_str_once(a, v, &c->brave_key, &have_brave, err,
+                                 errsz))
                     goto fail;
             } else if (!strcmp(a, "--header")) {
                 const char *eq = strchr(v, '=');
@@ -244,8 +251,11 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                 }
             }
             /* every branch above has copied v out of argv: hide the
-               secret ones from the process list (ps/htop) */
-            argv_mask_secret(a, argv[i]);
+               secret ones from the process list (ps/htop). the brave
+               key is a secret too: the generic masker only knows --key
+               and --header, so it is asked by that name */
+            argv_mask_secret(strcmp(a, "--brave-key") ? a : "--key",
+                             argv[i]);
         } else if (a[0] == '-' && a[1] == '-') {
             usage_err(err, errsz, "unknown flag '%s'", a);
             goto fail;
@@ -600,7 +610,8 @@ static int acp_session_bundle(acp_state_t *st, acp_session_t *s,
         if (rc) return rc;
     }
     cJSON *tools = call_build_agent_tools(
-        c, st->exe_path, st->cfg.bundle == ACP_BUNDLE_READ_ONLY, s->cwd);
+        c, st->exe_path, st->cfg.bundle == ACP_BUNDLE_READ_ONLY, s->cwd,
+        st->cfg.brave_key);
     int rc = acp_apply_tools(e, tools);
     cJSON_Delete(tools);
     if (rc) return rc;
@@ -1055,12 +1066,14 @@ static void acp_usage(FILE *out) {
           "              [--header <name=value>]...\n"
           "              [--mcp-proxy <config>]... "
           "[--bundle full|read-only]\n"
+          "              [--brave-key <token>]\n"
           "\n"
           "       an agent client protocol server on stdio: ndjson\n"
           "       json-rpc in, ndjson json-rpc out, one session per\n"
           "       session/new; --bundle attaches the agent toolset\n"
           "       (builtin mcp + deepwiki), read-only without the\n"
-          "       file-writing tools\n",
+          "       file-writing tools; --brave-key makes the bundled\n"
+          "       web_search use brave's api instead of duckduckgo\n",
           out);
 }
 

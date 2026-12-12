@@ -939,9 +939,14 @@ static bool valid_http_url(const char *u) {
     return ok;
 }
 
-/* GET a url; returns the body (malloc'd, *len_out set) or NULL with err */
+/* GET a url; returns the body (malloc'd, *len_out set) or NULL with err.
+   accept: the Accept header value (NULL = the html page default);
+   hdr_name/hdr_value: one optional extra request header (the brave
+   subscription token), NULL = none */
 static char *http_get(const char *url, size_t *len_out, char *ct_out,
-                      size_t ctsz, long *status_out, char *err, size_t errsz) {
+                      size_t ctsz, long *status_out, char *err, size_t errsz,
+                      const char *accept, const char *hdr_name,
+                      const char *hdr_value) {
     http_req_t r;
     memset(&r, 0, sizeof r);
     buf_init(&r.resp);
@@ -953,7 +958,9 @@ static char *http_get(const char *url, size_t *len_out, char *ct_out,
     r.read_to = 30;
     r.total_to = 60;
     struct curl_slist *hdrs = NULL;
-    http_hdr_add(&hdrs, "Accept", "text/html,application/xhtml+xml");
+    http_hdr_add(&hdrs, "Accept",
+                 accept ? accept : "text/html,application/xhtml+xml");
+    if (hdr_name && hdr_value) http_hdr_add(&hdrs, hdr_name, hdr_value);
     r.hdrs = hdrs;
     int rc = http_perform(&r);
     char *body = NULL;
@@ -979,10 +986,129 @@ static char *http_get(const char *url, size_t *len_out, char *ct_out,
 
 /* ---- web tools ---- */
 
+/* --brave-key (process-local, set by the agent's spawn line): the web
+   search goes through brave's search api instead of the duckduckgo
+   html page. NULL/empty = duckduckgo. like --read-only: one setter
+   before serving, no reset path */
+static char *g_brave_key;
+
+void builtin_set_brave_key(const char *key) {
+    free(g_brave_key);
+    g_brave_key = key && *key ? strdup(key) : NULL;
+}
+
+/* brave's web search api answer (json) -> the same "URL:/Description:"
+   blocks the duckduckgo parser produces; malloc'd. the first string
+   field of each result wins: url, then title, then description */
+char *builtin_brave_results(const char *json, size_t n) {
+    cJSON *root = cJSON_ParseWithLength(json ? json : "", n);
+    if (!root) return strdup("");
+    buf_t out;
+    buf_init(&out);
+    const cJSON *web = cJSON_GetObjectItemCaseSensitive(root, "web");
+    const cJSON *results =
+        web ? cJSON_GetObjectItemCaseSensitive(web, "results") : NULL;
+    size_t count = 0;
+    if (cJSON_IsArray(results)) {
+        const cJSON *r = NULL;
+        cJSON_ArrayForEach(r, results) {
+            if (count >= 25) break;
+            const cJSON *u =
+                cJSON_GetObjectItemCaseSensitive(r, "url");
+            const cJSON *t =
+                cJSON_GetObjectItemCaseSensitive(r, "title");
+            const cJSON *d =
+                cJSON_GetObjectItemCaseSensitive(r, "description");
+            if (!cJSON_IsString(u) || !u->valuestring ||
+                !u->valuestring[0])
+                continue;
+            /* the api sends the title/description as html fragments
+               (<b>, <strong>, &quot;): the tags drop, the entities
+               decode, the whitespace collapses. two buffers: the
+               decoder appends, so it never reads the buffer it writes
+               (a realloc would move the input under it) */
+            buf_t desc, plain;
+            buf_init(&desc);
+            buf_init(&plain);
+            const char *raw = cJSON_IsString(d) && d->valuestring &&
+                                       d->valuestring[0]
+                                   ? d->valuestring
+                                   : cJSON_IsString(t) && t->valuestring
+                                         ? t->valuestring
+                                         : "";
+            for (const char *p = raw; *p;) {
+                if (*p == '<') { /* skip to the tag's closing '>' */
+                    const char *e = strchr(p + 1, '>');
+                    if (!e) break;
+                    p = e + 1;
+                    continue;
+                }
+                buf_append_byte(&plain, *p++);
+            }
+            bm_ent_decode(&desc, plain.data ? plain.data : "", plain.len);
+            buf_free(&plain);
+            bm_collapse_ws(&desc);
+            if (count) buf_append_byte(&out, '\n');
+            buf_appendf(&out, "URL: %s\nDescription: %s\n", u->valuestring,
+                        desc.data ? desc.data : "");
+            buf_free(&desc);
+            count++;
+        }
+    }
+    cJSON_Delete(root);
+    return buf_steal(&out, NULL);
+}
+
+/* search through brave's api: GET, the subscription token in a header,
+   json back. errors come back as "web_search failed: ..." */
+static void brave_search(const char *keywords, buf_t *out,
+                         bool *is_error) {
+    buf_t url;
+    buf_init(&url);
+    buf_append_str(&url,
+                   "https://api.search.brave.com/res/v1/web/search?q=");
+    bm_url_encode(&url, keywords);
+    buf_append_str(&url, "&count=20");
+    size_t blen = 0;
+    char ct[128] = "", err[256] = "";
+    long status = 0;
+    char *body = http_get(url.data, &blen, ct, sizeof ct, &status, err,
+                          sizeof err, "application/json",
+                          "X-Subscription-Token", g_brave_key);
+    buf_free(&url);
+    if (!body) {
+        /* a bad token is the api's 401/422, the generic message already
+           says which status came back */
+        buf_clear(out);
+        buf_appendf(out, "web_search failed: %s", err);
+        *is_error = true;
+        return;
+    }
+    char *res = builtin_brave_results(body, blen);
+    free(body);
+    buf_clear(out);
+    if (res && res[0]) {
+        buf_t t;
+        buf_init(&t);
+        buf_append_str(&t, res);
+        bm_sanitize_utf8(&t);
+        if (t.len) buf_append(out, t.data, t.len);
+        else buf_append_str(out, "no results");
+        buf_free(&t);
+    } else {
+        buf_append_str(out, "no results");
+    }
+    free(res);
+}
+
 void tool_web_search(const cJSON *args, buf_t *out, bool *is_error) {
     const char *keywords = NULL;
     if (!bm_need_str(args, "keywords", &keywords, out)) {
         *is_error = true;
+        return;
+    }
+    if (g_brave_key) {
+        brave_search(keywords, out, is_error);
         return;
     }
     buf_t url;
@@ -993,7 +1119,7 @@ void tool_web_search(const cJSON *args, buf_t *out, bool *is_error) {
     char ct[128] = "", err[256] = "";
     long status = 0;
     char *body = http_get(url.data, &blen, ct, sizeof ct, &status, err,
-                          sizeof err);
+                          sizeof err, NULL, NULL, NULL);
     buf_free(&url);
     if (!body) {
         buf_clear(out);
@@ -1033,7 +1159,8 @@ void tool_web_fetch(const cJSON *args, buf_t *out, bool *is_error) {
     size_t blen = 0;
     char ct[128] = "", err[256] = "";
     long status = 0;
-    char *body = http_get(url, &blen, ct, sizeof ct, &status, err, sizeof err);
+    char *body = http_get(url, &blen, ct, sizeof ct, &status, err, sizeof err,
+                          NULL, NULL, NULL);
     if (!body) {
         buf_clear(out);
         buf_appendf(out, "web_fetch failed: %s", err);

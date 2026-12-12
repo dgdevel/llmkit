@@ -1,6 +1,6 @@
 # builtin-mcp
 
-`llmkit builtin-mcp` is an mcp server on stdio. It exposes a set of generic-use tools: web search, web fetch, file download, seven file operations, four process operations, two agent-skill operations, and the current date and time. It takes one optional argument: `--read-only` hides the tools that write the file system (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`) from tools/list and refuses their tools/call. `llmkit agent --read-only` passes the flag to the bundled server; the helper subagent inherits it (its seed copies the session's tool servers verbatim). It has no configuration file.
+`llmkit builtin-mcp` is an mcp server on stdio. It exposes a set of generic-use tools: web search, web fetch, file download, seven file operations, four process operations, two agent-skill operations, and the current date and time. It takes two optional flags: `--read-only` hides the tools that write the file system (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`) from tools/list and refuses their tools/call; `--brave-key <token>` routes `web_search` through the [Brave Search API](https://api-dashboard.search.brave.com/) instead of the duckduckgo html page. `llmkit agent` passes both flags to the bundled server (`--read-only`, `--brave-key <token>`); the helper subagent inherits them (its seed copies the session's tool servers verbatim). It has no configuration file.
 
 Test it with the mcp-repl feature:
 
@@ -52,14 +52,14 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 
 ### web_search(keywords)
 
-The tool queries the duckduckgo html endpoint (`html.duckduckgo.com/html/`). It answers with results separated by one blank line:
+The tool queries the duckduckgo html endpoint (`html.duckduckgo.com/html/`) by default. With `--brave-key <token>` (on `llmkit builtin-mcp` or `llmkit agent`) it queries Brave's Search API instead (`api.search.brave.com/res/v1/web/search`, the token in the `X-Subscription-Token` header, `count=20`). Both answer with results separated by one blank line:
 
 ```
 URL: ${URL}
 Description: ${brief_description}
 ```
 
-Duckduckgo redirect links are unwrapped to the real target url. At most 25 results are returned. Failures (transport, non-2xx) come back as `isError` replies.
+Duckduckgo redirect links are unwrapped to the real target url; the Brave description falls back to the title when the api sends none. At most 25 results are returned. Failures (transport, non-2xx - a rejected Brave token answers 401/422) come back as `isError` replies.
 
 ### web_fetch(url)
 
