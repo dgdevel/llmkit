@@ -69,10 +69,8 @@ static const arg_def_t ARGS_files_search[] = {
 };
 static const arg_def_t ARGS_file_read[] = {
     {"path", "string", prompt_mcp_file_read_arguments_path, true},
-    {"lines_offset", "integer", prompt_mcp_file_read_arguments_lines_offset,
-     true},
-    {"lines_length", "integer", prompt_mcp_file_read_arguments_lines_length,
-     true},
+    {"offset", "integer", prompt_mcp_file_read_arguments_offset, false},
+    {"length", "integer", prompt_mcp_file_read_arguments_length, false},
 };
 static const arg_def_t ARGS_file_create[] = {
     {"path", "string", prompt_mcp_file_create_arguments_path, true},

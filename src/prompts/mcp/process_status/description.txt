@@ -1,1 +1,1 @@
-Report on a process
+Report on a process: PID, state (running or terminated), last output line, exit code and duration.

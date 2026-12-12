@@ -113,6 +113,11 @@ typedef struct {
 
 /* case-insensitive substring test */
 bool bm_ci_contains(const char *hay, const char *needle);
+/* "PID:<n>"[:stdout|:stderr] -> malloc'd real path of the process temp
+   file, NULL when not a PID path; err gets "unknown pid: PID:<n>" or
+   "malformed PID path: '<path>'" and NULL is returned (process.c);
+   bare "PID:<n>" yields a merged both-streams snapshot file path */
+char *bm_pid_path(const char *path, char *err, size_t errsz);
 /* qsort comparator for a char *[] of names (util.c) */
 int bm_cmp_names(const void *a, const void *b);
 bool bm_is_ws(char c);
@@ -149,6 +154,9 @@ bool bm_need_str(const cJSON *args, const char *name, const char **out,
                  buf_t *err);
 bool bm_need_int(const cJSON *args, const char *name, long long *out,
                  buf_t *err);
+/* optional variant: *out keeps its default when the argument is absent */
+bool bm_opt_int(const cJSON *args, const char *name, long long *out,
+                buf_t *err);
 /* required path argument: like bm_need_str but the value is dup'd and
    slash-normalized ('\' -> '/', windows input); free() the copy.
    NULL + error appended when absent */

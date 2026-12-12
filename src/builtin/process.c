@@ -772,8 +772,13 @@ static void proc_quote(buf_t *out, const char *line, bool *cut) {
    advice */
 static void proc_report(buf_t *out, proc_rec_t *p) {
     pthread_mutex_lock(&p->m);
+    /* last output line for a quick glance */
+    const char *last = "(no output yet)";
+    if (p->ntail > 0) last = p->tail[p->ntail - 1];
     if (p->exited) {
-        buf_appendf(out, "Exit code: %d\n", p->exit_code);
+        buf_appendf(out, "PID %ld terminated.\n", p->pid);
+        buf_appendf(out, "Last line: %s\n", last);
+        buf_appendf(out, "Exit Code: %d\n", p->exit_code);
         buf_appendf(out, "Duration: %.3fs\n",
                     (p->t_end ? p->t_end : mono_now()) - p->t_start);
         if (p->script_path)
@@ -781,6 +786,9 @@ static void proc_report(buf_t *out, proc_rec_t *p) {
                         p->script_path);
     } else {
         buf_appendf(out, "PID %ld is still running.\n", p->pid);
+        buf_appendf(out, "Last line: %s\n", last);
+        buf_appendf(out, "Duration so far: %.3fs\n",
+                    mono_now() - p->t_start);
     }
     buf_append_str(out, "First and last five output lines:\n");
     bool cut = false;
@@ -844,7 +852,7 @@ static void proc_report_foreign(buf_t *out, long long pid, bool alive) {
         buf_appendf(out, "PID %lld is still running.\n", pid);
         buf_append_str(out, "Use process_wait to wait for it.\n");
     } else {
-        buf_appendf(out, "PID %lld is not running.\n", pid);
+        buf_appendf(out, "PID %lld terminated.\n", pid);
     }
     buf_append_str(out,
                    "No exit code or output: this pid was not spawned by "
@@ -1051,6 +1059,78 @@ static proc_rec_t *proc_find(long long pid) {
     for (proc_rec_t *it = g_procs; it; it = it->next)
         if ((long long)it->pid == pid) return it;
     return NULL;
+}
+
+/* "PID:<n>", "PID:<n>:stdout", "PID:<n>:stderr" -> malloc'd real path of
+   the process temp file, NULL when the path is not a PID path; the pid
+   was not spawned by this server or the path is malformed when err is
+   filled. Bare "PID:<n>" means BOTH streams: a merged snapshot file
+   <stem>.both is (re)written fresh on every call from the two stream
+   files - it is a regenerated snapshot, not kept by the process record */
+static void pid_merge_streams(const char *opath, const char *epath,
+                              const char *bpath) {
+    FILE *b = fopen(bpath, "wb");
+    if (!b) return;
+    const char *srcs[2] = { opath, epath };
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(srcs[i], "rb");
+        if (!f) continue; /* unreadable stream treated as empty */
+        char tmp[8192];
+        size_t n;
+        while ((n = fread(tmp, 1, sizeof tmp, f)) > 0)
+            fwrite(tmp, 1, n, b);
+        fclose(f);
+    }
+    fclose(b);
+}
+
+char *bm_pid_path(const char *path, char *err, size_t errsz) {
+    if (err && errsz) *err = '\0';
+    if (strncmp(path, "PID:", 4)) return NULL;
+    const char *s = path + 4;
+    if (*s < '0' || *s > '9') {
+        if (err) snprintf(err, errsz, "malformed PID path: '%s'", path);
+        return NULL;
+    }
+    long long pid = 0;
+    while (*s >= '0' && *s <= '9') {
+        pid = pid * 10 + (*s - '0');
+        s++;
+    }
+    bool stderr_sel = false, both = false;
+    if (!strcmp(s, ":stdout")) {
+    } else if (!strcmp(s, ":stderr")) {
+        stderr_sel = true;
+    } else if (*s) {
+        if (err) snprintf(err, errsz, "malformed PID path: '%s'", path);
+        return NULL; /* trailing garbage */
+    } else {
+        both = true;
+    }
+    if (pid <= 0) {
+        if (err) snprintf(err, errsz, "malformed PID path: '%s'", path);
+        return NULL;
+    }
+    proc_rec_t *p = proc_find(pid);
+    if (!p) {
+        if (err) snprintf(err, errsz, "unknown pid: PID:%lld", pid);
+        return NULL;
+    }
+    if (!both) return strdup(stderr_sel ? p->err_path : p->out_path);
+    /* merged both-streams snapshot, rebuilt each call */
+    size_t len = strlen(p->out_path); /* .../<stem>.stdout */
+    if (len < 8 || strcmp(p->out_path + len - 7, ".stdout")) {
+        if (err) snprintf(err, errsz, "unknown pid: PID:%lld", pid);
+        return NULL;
+    }
+    char bpath[1024];
+    if (snprintf(bpath, sizeof bpath, "%.*s.both", (int)(len - 7),
+                 p->out_path) >= (int)sizeof bpath) {
+        if (err) snprintf(err, errsz, "unknown pid: PID:%lld", pid);
+        return NULL;
+    }
+    pid_merge_streams(p->out_path, p->err_path, bpath);
+    return strdup(bpath);
 }
 
 void tool_process_status(const cJSON *args, buf_t *out, bool *is_error) {

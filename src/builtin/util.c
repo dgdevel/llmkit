@@ -656,3 +656,18 @@ bool bm_need_int(const cJSON *args, const char *name, long long *out,
     *out = (long long)d;
     return true;
 }
+
+/* optional integer argument: *out stays when absent, error when present
+   but not an integer */
+bool bm_opt_int(const cJSON *args, const char *name, long long *out,
+                buf_t *err) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(args, name);
+    if (!cJSON_IsNumber(v)) return true;
+    double d = v->valuedouble;
+    if (d != (double)(long long)d) {
+        buf_appendf(err, "argument '%s' must be an integer", name);
+        return false;
+    }
+    *out = (long long)d;
+    return true;
+}

@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <limits.h>
 #include <time.h>
 
 static int cmp_names(const void *a, const void *b) {
@@ -282,6 +283,35 @@ static void tool_files(const cJSON *args, buf_t *out, bool *is_error,
         *is_error = true;
         return;
     }
+    if (content) { /* content search on a process temp file pseudo-path */
+        char perr[128] = "";
+        char *pidp = bm_pid_path(path, perr, sizeof perr);
+        if (perr[0]) {
+            buf_clear(out);
+            buf_appendf(out, "%s", perr);
+            free(path);
+            *is_error = true;
+            regfree(&rx);
+            return;
+        }
+        if (pidp) {
+            free(path);
+            path = pidp;
+            struct stat pst;
+            walk_ctx_t w = { out, rx, true, false, hidden, true, 0, 0 };
+            if (stat(path, &pst) == 0 && S_ISREG(pst.st_mode))
+                emit_entry(&w, path, &pst);
+            regfree(&rx);
+            free(path);
+            if (!w.total) {
+                buf_clear(out);
+                buf_append_str(out,
+                               "No files or directory match the requested "
+                               "filters");
+            }
+            return;
+        }
+    }
     walk_ctx_t w = { out, rx, content, recurse, hidden, true, 0, 0 };
     char werr[256] = "";
     bool ok = walk_start(&w, path, werr, sizeof werr);
@@ -314,18 +344,32 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
     long long off = 0, count = -1;
     if (!(path = bm_need_path(args, "path", out)) ||
-        !bm_need_int(args, "lines_offset", &off, out) ||
-        !bm_need_int(args, "lines_length", &count, out)) {
+        !bm_opt_int(args, "offset", &off, out) ||
+        !bm_opt_int(args, "length", &count, out)) {
         free(path);
         *is_error = true;
         return;
     }
-    if (off < 0 || count < 0) {
+    if (off < 0) {
         buf_clear(out);
-        buf_append_str(out, "lines_offset and lines_length must not be negative");
+        buf_append_str(out, "offset must not be negative");
         free(path);
         *is_error = true;
         return;
+    }
+    /* PID pseudo-path: read the process stdout/stderr temp file */
+    char perr[128] = "";
+    char *pidp = bm_pid_path(path, perr, sizeof perr);
+    if (perr[0]) {
+        buf_clear(out);
+        buf_appendf(out, "%s", perr);
+        free(path);
+        *is_error = true;
+        return;
+    }
+    if (pidp) {
+        free(path);
+        path = pidp;
     }
     struct stat st;
     if (stat(path, &st) || !S_ISREG(st.st_mode)) {
@@ -362,16 +406,59 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
         *is_error = true;
         return;
     }
-    /* split lines */
-    size_t start = 0;
+    /* negative length: tail window of |count| lines ending at file end,
+       starting off lines into that window. positive: [off, off+count).
+       absent (or 0): to end of file. */
+    const cJSON *lenarg = cJSON_GetObjectItemCaseSensitive(args, "length");
+    unsigned long long first_line, last_line; /* inclusive, 0-based */
+    bool tail_mode = count < 0 && cJSON_IsNumber(lenarg);
+    unsigned long long want =
+        tail_mode ? (unsigned long long)(-count) : (unsigned long long)count;
+    /* split lines, count them in a first pass */
+    size_t start = 0, nlines = 0;
+    for (size_t i = 0; i < b.len; i++)
+        if (b.data[i] == '\n') {
+            nlines++;
+            start = i + 1;
+        }
+    if (start < b.len) nlines++;
+    if (tail_mode) {
+        if (want == 0 || off >= (long long)want) {
+            buf_free(&b);
+            free(path);
+            return; /* empty result, valid */
+        }
+        unsigned long long win = want < nlines ? want : nlines;
+        unsigned long long skip = (unsigned long long)off < win
+                                      ? (unsigned long long)off : win;
+        last_line = nlines - 1;
+        first_line = last_line + 1 - (win - skip);
+    } else {
+        first_line = (unsigned long long)off;
+        if (count <= 0) /* absent or 0: to end of file */
+            last_line = ULLONG_MAX;
+        else
+            last_line = first_line + (unsigned long long)count - 1;
+        if ((unsigned long long)off > nlines) {
+            buf_free(&b);
+            buf_clear(out);
+            buf_appendf(out,
+                        "offset %lld beyond end of file (%llu lines)",
+                        off, nlines);
+            free(path);
+            *is_error = true;
+            return;
+        }
+    }
+    /* emit selected lines */
+    start = 0;
     unsigned long long lno = 0;
     bool first = true;
     for (size_t i = 0; i < b.len; i++) {
         if (b.data[i] == '\n') {
             size_t len = i - start;
             if (len && b.data[start + len - 1] == '\r') len--;
-            if (lno >= (unsigned long long)off &&
-                lno < (unsigned long long)off + (unsigned long long)count) {
+            if (lno >= first_line && lno <= last_line) {
                 if (!first) buf_append_byte(out, '\n');
                 buf_appendf(out, "%llu: ", lno + 1);
                 buf_append(out, b.data + start, len);
@@ -384,8 +471,7 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
     if (start < b.len) { /* final line without terminator */
         size_t len = b.len - start;
         if (len && b.data[start + len - 1] == '\r') len--;
-        if (lno >= (unsigned long long)off &&
-            lno < (unsigned long long)off + (unsigned long long)count) {
+        if (lno >= first_line && lno <= last_line) {
             if (!first) buf_append_byte(out, '\n');
             buf_appendf(out, "%llu: ", lno + 1);
             buf_append(out, b.data + start, len);
@@ -393,14 +479,6 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
         lno++;
     }
     buf_free(&b);
-    if ((unsigned long long)off > lno) {
-        buf_clear(out);
-        buf_appendf(out, "lines_offset %lld beyond end of file (%llu lines)",
-                    off, lno);
-        free(path);
-        *is_error = true;
-        return;
-    }
     free(path);
 }
 

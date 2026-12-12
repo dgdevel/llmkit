@@ -1,0 +1,1 @@
+number of lines; negative = last |length| lines of the file (tail), default -1 (to end)

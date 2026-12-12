@@ -2061,11 +2061,11 @@ static void test_fr_enrich(void) {
     const char *req =
         "{\"type\":\"tool_request\",\"tool\":\"file_read\","
         "\"arguments\":{\"path\":\"/tmp/llmkit-test-fr-enrich.c\","
-        "\"lines_offset\":0,\"lines_length\":5},\"id\":\"r1\"}";
+        "\"offset\":0,\"length\":5},\"id\":\"r1\"}";
     const char *req2 =
         "{\"type\":\"tool_request\",\"tool\":\"file_read\","
         "\"arguments\":{\"path\":\"/tmp/llmkit-test-fr-enrich.c\","
-        "\"lines_offset\":0,\"lines_length\":5},\"id\":\"r2\"}";
+        "\"offset\":0,\"length\":5},\"id\":\"r2\"}";
     turns[0] = (fturn_t){ .recs = (const char *[]){ req }, .nrecs = 1,
                           .kind = TURN_TOOLS, .abort_after = -1 };
     turns[1] = (fturn_t){ .recs = (const char *[]){ req2 }, .nrecs = 1,
@@ -2846,16 +2846,83 @@ static void test_builtin(void) {
 
     t = bc_call("file_read",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
-                "\"lines_offset\":1,\"lines_length\":2}", &ie);
+                "\"offset\":1,\"length\":2}", &ie);
     check_str(t, "2: beta\n3: gamma", "builtin: file_read slice");
     free(t);
 
     t = bc_call("file_read",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
-                "\"lines_offset\":9,\"lines_length\":1}", &ie);
+                "\"offset\":9,\"length\":1}", &ie);
     check(ie && t && strstr(t, "beyond end of file"),
           "builtin: file_read offset past end");
     free(t);
+
+    t = bc_call("file_read",
+                "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
+                "\"offset\":0,\"length\":-2}", &ie);
+    check_str(t, "2: beta\n3: gamma", "builtin: file_read tail");
+    free(t);
+
+    t = bc_call("file_read",
+                "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
+                "\"offset\":1,\"length\":-2}", &ie);
+    check_str(t, "3: gamma", "builtin: file_read tail with offset");
+    free(t);
+
+    /* PID pseudo-path: process output is readable/searchable directly */
+    t = bc_call("process_exec", "{\"cmdline\":\"echo pidline\"}", &ie);
+    long long pidline = -1;
+    if (t) {
+        char *pp = strstr(t, "PID ");
+        if (pp) pidline = strtoll(pp + 4, NULL, 10);
+    }
+    check(!ie && t && strstr(t, "terminated.") && pidline > 0,
+          "builtin: pid path test setup");
+    free(t);
+    if (pidline > 0) {
+        char pargs[128];
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld\",\"offset\":0,\"length\":10}",
+                 pidline);
+        t = bc_call("file_read", pargs, &ie);
+        check(!ie && t && strstr(t, "pidline"),
+              "builtin: file_read on a PID path");
+        free(t);
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld\",\"regex\":\"pidline\"}",
+                 pidline);
+        t = bc_call("files_search", pargs, &ie);
+        check(!ie && t && strstr(t, ": pidline\n"),
+              "builtin: files_search on a PID path");
+        free(t);
+        /* bare PID: both streams; stderr: stdout-only word must not match */
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld\",\"regex\":\"pidline\"}", pidline);
+        t = bc_call("files_search", pargs, &ie);
+        check(!ie && t && strstr(t, ": pidline\n"),
+              "builtin: files_search bare PID matches stdout");
+        free(t);
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld:stderr\",\"regex\":\"pidline\"}",
+                 pidline);
+        t = bc_call("files_search", pargs, &ie);
+        check(!ie && t && strstr(t, "No files or directory match"),
+              "builtin: files_search stderr no-match message");
+        free(t);
+        /* unknown pid -> error naming it */
+        t = bc_call("file_read",
+                    "{\"path\":\"PID:999999999\",\"offset\":0,\"length\":10}",
+                    &ie);
+        check(ie && t && strstr(t, "unknown pid"),
+              "builtin: file_read unknown pid errors");
+        free(t);
+        /* malformed pid -> error teaching the syntax */
+        t = bc_call("file_read",
+                    "{\"path\":\"PID:abc\",\"offset\":0,\"length\":10}", &ie);
+        check(ie && t && strstr(t, "malformed PID path"),
+              "builtin: file_read malformed pid errors");
+        free(t);
+    }
 
     /* edit: stated line 5, real line 2 (within tolerance 5), multi line
        replacement keeps the new block's relative indentation */
@@ -2868,7 +2935,7 @@ static void test_builtin(void) {
     free(t);
     t = bc_call("file_read",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
-                "\"lines_offset\":1,\"lines_length\":2}", &ie);
+                "\"offset\":1,\"length\":2}", &ie);
     check_str(t, "2: b:\n3:   x", "builtin: file_edit kept relative indent");
     free(t);
 
@@ -3614,7 +3681,9 @@ static void test_builtin(void) {
     /* process tools: completed reply, stream-stamped lines, head and
        tail, temp file */
     t = bc_call("process_exec", "{\"cmdline\":\"echo one; echo two\"}", &ie);
-    check(!ie && t && strstr(t, "Exit code: 0\n") &&
+    check(!ie && t && strstr(t, "terminated.\n") &&
+              strstr(t, "Exit Code: 0\n") &&
+              strstr(t, "Last line: ") &&
               strstr(t, "First and last five output lines:\n") &&
               strstr(t, ": one\n") && strstr(t, ": two\n") &&
               strstr(t, "To repeat invocation use ") &&
@@ -3628,7 +3697,7 @@ static void test_builtin(void) {
                 "{\"cmdline\":"
                 "\"seq 1 12\"}",
                 &ie);
-    check(!ie && t && strstr(t, "Exit code: 0") &&
+    check(!ie && t && strstr(t, "Exit Code: 0") &&
               !strstr(t, "To repeat invocation use ") &&
               !strstr(t, ".sh") &&
               strstr(t, "First and last five output lines:\n") &&
@@ -3681,7 +3750,7 @@ static void test_builtin(void) {
        no repeat line, argv splitting collapses whitespace runs */
     t = bc_call("process_exec",
                 "{\"cmdline\":\"printf plain-%s-%s one two\"}", &ie);
-    check(!ie && t && strstr(t, "Exit code: 0") &&
+    check(!ie && t && strstr(t, "Exit Code: 0") &&
               strstr(t, ": plain-one-two\n") &&
               !strstr(t, "To repeat invocation use ") &&
               !strstr(t, ".sh"),
@@ -3690,7 +3759,7 @@ static void test_builtin(void) {
 
     t = bc_call("process_exec",
                 "{\"cmdline\":\"echo   spaced\tout\"}", &ie);
-    check(!ie && t && strstr(t, "Exit code: 0") &&
+    check(!ie && t && strstr(t, "Exit Code: 0") &&
               strstr(t, ": spaced out\n") &&
               !strstr(t, "To repeat invocation use "),
           "builtin: process_exec direct exec collapses whitespace");
@@ -3700,7 +3769,7 @@ static void test_builtin(void) {
        and sh's own "not found" exit code is 127 */
     t = bc_call("process_exec",
                 "{\"cmdline\":\"no-such-binary-xyz arg\"}", &ie);
-    check(!ie && t && strstr(t, "Exit code: 127") &&
+    check(!ie && t && strstr(t, "Exit Code: 127") &&
               strstr(t, "To repeat invocation use "),
           "builtin: process_exec missing binary goes through the shell");
     free(t);
@@ -3719,7 +3788,7 @@ static void test_builtin(void) {
                       strstr(spath, "llmkit-proc-");
         char jargs[640];
         snprintf(jargs, sizeof jargs,
-                 "{\"path\":\"%s\",\"lines_offset\":0,\"lines_length\":10}",
+                 "{\"path\":\"%s\",\"offset\":0,\"length\":10}",
                  spath);
         char *ft = shname ? bc_call("file_read", jargs, &ie) : NULL;
         check(!ie && ft && strstr(ft, "#!/bin/sh") &&
@@ -3743,7 +3812,7 @@ static void test_builtin(void) {
                 "{\"cmdline\":"
                 "\"echo a; echo b; echo c; echo d; echo e\"}",
                 &ie);
-    check(!ie && t && strstr(t, "Exit code: 0") &&
+    check(!ie && t && strstr(t, "Exit Code: 0") &&
               strstr(t, ": a\n") && strstr(t, ": b\n") &&
               strstr(t, ": c\n") && strstr(t, ": d\n") &&
               strstr(t, ": e\n") && !strstr(t, "lines omitted") &&
@@ -3828,7 +3897,7 @@ static void test_builtin(void) {
 
     /* exit is a shell builtin, no executable to resolve: shell path */
     t = bc_call("process_exec", "{\"cmdline\":\"exit 7\"}", &ie);
-    check(!ie && t && strstr(t, "Exit code: 7") &&
+    check(!ie && t && strstr(t, "Exit Code: 7") &&
               strstr(t, "To repeat invocation use ") &&
               strstr(t, "Duration: "),
           "builtin: process_exec exit code");
@@ -3851,7 +3920,7 @@ static void test_builtin(void) {
     free(t);
 
     t = bc_call("process_status", "{\"pid\":999999999}", &ie);
-    check(!ie && t && strstr(t, "is not running") &&
+    check(!ie && t && strstr(t, "terminated.") &&
               strstr(t, "not spawned by this server"),
           "builtin: process_status of a foreign dead pid");
     free(t);
@@ -3866,6 +3935,8 @@ static void test_builtin(void) {
     t = bc_call("process_exec", "{\"cmdline\":\"echo started; sleep 3\"}",
                 &ie);
     check(!ie && t && strstr(t, "is still running") &&
+              strstr(t, "Last line: ") &&
+              strstr(t, "Duration so far: ") &&
               strstr(t, "Use process_status or process_wait.") &&
               strstr(t, ": started\n"),
           "builtin: process_exec wait reports still running");
@@ -3888,10 +3959,10 @@ static void test_builtin(void) {
         for (int i = 0; i < 10 && !done; i++) {
             msleep(500);
             fin = bc_call("process_status", pargs, &ie);
-            if (!ie && fin && strstr(fin, "Exit code: 0")) done = true;
+            if (!ie && fin && strstr(fin, "terminated.")) done = true;
             else free(fin), fin = NULL;
         }
-        check(done && fin && strstr(fin, "Exit code: 0") &&
+        check(done && fin && strstr(fin, "Exit Code: 0") &&
                   strstr(fin, ": started\n"),
               "builtin: process_status sees the completion");
         free(fin);
@@ -3931,7 +4002,7 @@ static void test_builtin(void) {
         waitpid(fpid, NULL, 0); /* reaped, so no zombie masks the exit */
         snprintf(fargs, sizeof fargs, "{\"pid\":%d,\"timeout\":30}", (int)fpid);
         t = bc_call("process_wait", fargs, &ie);
-        check(!ie && t && strstr(t, "is not running") &&
+        check(!ie && t && strstr(t, "terminated.") &&
                   strstr(t, "not spawned by this server"),
               "builtin: process_wait foreign pid termination");
         free(t);
@@ -3957,7 +4028,7 @@ static void test_builtin(void) {
         free(t);
         snprintf(pargs, sizeof pargs, "{\"pid\":%ld,\"timeout\":30}", pid);
         t = bc_call("process_wait", pargs, &ie);
-        check(!ie && t && strstr(t, "Exit code: 0") &&
+        check(!ie && t && strstr(t, "Exit Code: 0") &&
                   strstr(t, ": waiting\n") &&
                   !strstr(t, "still running"),
               "builtin: process_wait sees the termination");
@@ -4179,7 +4250,7 @@ static void test_path_norm(void) {
     write_file("/tmp/llmkit-test-builtin/pn/a.txt", "one\ntwo\n");
     t = bc_call("file_read",
                 "{\"path\":\"\\\\tmp\\\\llmkit-test-builtin\\\\pn\\\\a.txt\","
-                "\"lines_offset\":0,\"lines_length\":10}", &ie);
+                "\"offset\":0,\"length\":10}", &ie);
     check(!ie && t && strstr(t, "one"), "path: file_read takes backslashes");
     free(t);
 

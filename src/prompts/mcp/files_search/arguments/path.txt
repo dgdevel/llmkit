@@ -1,1 +1,1 @@
-Root of the walk
+Root of the walk; or "PID:<pid>[:stdout|stderr]" for a process output
