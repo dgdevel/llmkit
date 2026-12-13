@@ -10,19 +10,20 @@
 #include <time.h>
 
 /* process_exec runs a command line through the shell and waits 2min;
-   process_status reports on a pid it spawned - or, minus the output,
-   on any other pid in the os; process_wait blocks on one until it
-   exits or a timeout passes. Every process owns one
-   record for the lifetime of the server: the pid, the exit code once
-   reaped, and the output. stdout and stderr arrive on two pipes and
-   land in two separate per-process temp files, <stem>.stdout and
-   <stem>.stderr (the two streams stay
-   distinguishable by file; a line's true writer is only known
-   for whole lines - one write() spanning both streams cannot happen,
-   but partial-line interleave at the boundary is accepted), a detached
-   reader stamps each line "HH:MM:SS: " per source pipe, appends it to
-   the stream's temp file and rotates
-   a five-line tail. On posix a plain single command with no shell
+    process_status reports on a pid it spawned - or, minus the output,
+    on any other pid in the os; process_wait blocks on one until it
+    exits or a timeout passes. Every process owns one
+    record for the lifetime of the server: the pid, the exit code once
+    reaped, and the output. stdout and stderr arrive on two pipes and
+    land in two separate per-process temp files, <stem>.stdout and
+    <stem>.stderr (the two streams stay
+    distinguishable by file; a line's true writer is only known
+    for whole lines - one write() spanning both streams cannot happen,
+    but partial-line interleave at the boundary is accepted), plus the
+    merged <stem>.both in true arrival order; a detached
+    reader stamps each line "HH:MM:SS: ", appends it to the stream's
+    temp file and to the merged file, and rotates
+    a five-line tail. On posix a plain single command with no shell
    syntax, whose first word resolves to an executable file, is
    executed directly (execvp) with no temp script and no repeat
    line; everything else goes through the shell script as before.
@@ -65,17 +66,22 @@ typedef struct proc_rec {
     int ntail;
     char *out_path;            /* the temp file with stdout */
     char *err_path;            /* the temp file with stderr */
+    char *both_path;           /* the temp file with both streams
+                                  interleaved in arrival order */
     char *script_path;         /* the temp script the cmdline lives in;
                                   NULL when the cmdline runs directly */
     char **exec_argv;          /* NULL-terminated argv for direct exec
                                   (posix only), freed right after spawn */
     FILE *out;                 /* reader-owned while the reader lives */
     FILE *err;                 /* same, for stderr */
+    FILE *both;                /* same, merged arrival-order stream */
     int out_fd;                /* the stdout pipe, reader-owned */
     int err_fd;                /* the stderr pipe, reader-owned */
     pthread_mutex_t m;         /* guards the fields the reader fills */
 #ifdef _WIN32
     void *hproc; /* HANDLE; kept for the entry's lifetime */
+    void *hjob; /* HANDLE; the job holding the whole child tree, or NULL
+                   when job objects are unavailable */
     void *out_r; /* HANDLE, stdout read end; reader-owned */
     void *err_r; /* HANDLE, stderr read end; reader-owned */
 #endif
@@ -94,9 +100,11 @@ static void hms_now(char out[9]) {
     snprintf(out, 9, "%02d:%02d:%02d", tm->tm_hour, tm->tm_min, tm->tm_sec);
 }
 
-/* stamp one output line and record it: temp file, counter, tail */
+/* stamp one output line and record it: temp file, merged file, counter,
+   tail. the stream file and the merged file get the same stamped line,
+   in the same lock, so the merged order is the true arrival order */
 static void proc_emit(proc_rec_t *p, FILE *f, const char *s,
-                      size_t n) {
+                       size_t n) {
     char ts[9];
     hms_now(ts);
     buf_t ln;
@@ -104,12 +112,17 @@ static void proc_emit(proc_rec_t *p, FILE *f, const char *s,
     buf_appendf(&ln, "%s: ", ts);
     for (size_t i = 0; i < n; i++) /* NUL bytes would cut the json reply */
         buf_append_byte(&ln, s[i] ? s[i] : '?');
+    pthread_mutex_lock(&p->m);
     if (f) {
         fwrite(ln.data, 1, ln.len, f);
         fputc('\n', f);
         fflush(f); /* live readers must see each line */
     }
-    pthread_mutex_lock(&p->m);
+    if (p->both) {
+        fwrite(ln.data, 1, ln.len, p->both);
+        fputc('\n', p->both);
+        fflush(p->both);
+    }
     if (p->ntail == BM_PROC_TAIL) {
         free(p->tail[0]);
         memmove(p->tail, p->tail + 1, sizeof(char *) * (BM_PROC_TAIL - 1));
@@ -143,15 +156,17 @@ static int wait_code(int st) {
 #endif
 
 #ifndef _WIN32
-/* drain one fd's buffered bytes, emitting one annotated line per
-   newline; stops when the read would block or the pipe is empty. the
-   caller decides, on eof, when the fd is spent */
-static void proc_drain(proc_rec_t *p, int fd, FILE *f, buf_t *pend) {
+/* read one chunk from fd, emit the complete lines in it, keep the tail
+   partial in pend. ONE read per call: the poll loop re-arms both fds
+   between reads, so the two streams interleave in true arrival order
+   in the merged file - draining a pipe dry here would serialize them.
+   the caller decides, on eof, when the fd is spent */
+static size_t proc_drain(proc_rec_t *p, int fd, FILE *f, buf_t *pend) {
     char chunk[8192];
-    for (;;) {
-        ssize_t n = read(fd, chunk, sizeof chunk);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return;
+    ssize_t n = read(fd, chunk, sizeof chunk);
+    if (n < 0 && errno == EINTR) n = 0;
+    if (n <= 0) return 0;
+    {
         size_t start = 0;
         for (size_t i = 0; i < (size_t)n; i++) {
             if (chunk[i] != '\n') continue;
@@ -173,9 +188,10 @@ static void proc_drain(proc_rec_t *p, int fd, FILE *f, buf_t *pend) {
             memmove(pend->data, pend->data + BM_PROC_LINE_CAP, keep);
             pend->len = keep;
             pend->data[keep] = '\0';
-        }
-    }
-}
+            }
+            }
+            return (size_t)n;
+            }
 
 /* detached: drain both pipes, one annotated line per newline, stdout
    and stderr each into their own temp file. the process is reaped
@@ -196,10 +212,12 @@ static void *proc_reader(void *arg) {
             break;
         }
         if (open_out && (fds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            proc_drain(p, p->out_fd, p->out, &pend_out);
-            char b; /* read returns 0 only when the pipe holds nothing
-                       and the write end is closed: the fd is spent */
-            if (read(p->out_fd, &b, 1) == 0) {
+            size_t got = proc_drain(p, p->out_fd, p->out, &pend_out);
+            /* eof: poll says hangup/error and no bytes came: the write
+               end is closed and the pipe is dry. never probe with a
+               read: between FIONREAD and the read a new byte may land
+               and get swallowed */
+            if (got == 0 && (fds[0].revents & (POLLHUP | POLLERR))) {
                 close(p->out_fd);
                 p->out_fd = -1;
                 open_out = false;
@@ -207,9 +225,8 @@ static void *proc_reader(void *arg) {
             }
         }
         if (open_err && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            proc_drain(p, p->err_fd, p->err, &pend_err);
-            char b;
-            if (read(p->err_fd, &b, 1) == 0) {
+            size_t got = proc_drain(p, p->err_fd, p->err, &pend_err);
+            if (got == 0 && (fds[1].revents & (POLLHUP | POLLERR))) {
                 close(p->err_fd);
                 p->err_fd = -1;
                 open_err = false;
@@ -317,6 +334,10 @@ static void *proc_reader(void *arg) {
     if (p->err) {
         fclose(p->err);
         p->err = NULL;
+    }
+    if (p->both) {
+        fclose(p->both);
+        p->both = NULL;
     }
 #ifdef _WIN32
     if (p->hproc) {
@@ -442,8 +463,44 @@ static bool proc_mktemp_pair(char *opath, size_t osz, FILE **of,
         return false;
     }
     return true;
-#endif
-}
+    #endif
+    }
+
+    /* the merged arrival-order file <stem>.both next to the stream pair;
+    optional: a failure leaves *bf NULL and the merged pseudo-path falls
+    back to rebuilding the snapshot from the two stream files */
+    static void proc_open_both(const char *opath, char *bpath, size_t bsz,
+                           FILE **bf) {
+    *bf = NULL;
+    size_t len = strlen(opath); /* .../<stem>.stdout */
+    if (len < 8 || strcmp(opath + len - 7, ".stdout")) return;
+    if (snprintf(bpath, bsz, "%.*s.both", (int)(len - 7), opath) >=
+        (int)bsz)
+        return;
+    #ifdef _WIN32
+    HANDLE hb = CreateFileA(bpath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hb == INVALID_HANDLE_VALUE) return;
+    int fdb = _open_osfhandle((intptr_t)hb, _O_BINARY | _O_NOINHERIT);
+    if (fdb < 0) {
+        CloseHandle(hb);
+        return;
+    }
+    *bf = fdopen(fdb, "wb");
+    if (!*bf) {
+        close(fdb);
+        DeleteFileA(bpath);
+    }
+    #else
+    int fdb = open(bpath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fdb < 0) return;
+    *bf = fdopen(fdb, "wb");
+    if (!*bf) {
+        close(fdb);
+        remove(bpath);
+    }
+    #endif
+    }
 
 #ifndef _WIN32
 /* whether the cmdline carries shell syntax: quotes, pipes,
@@ -666,6 +723,25 @@ static int proc_spawn(const char *cmdline, proc_rec_t *p) {
     CloseHandle(pi.hThread);
     p->hproc = pi.hProcess; /* the failure paths below leave the child to
                                the caller's kill-and-wipe cleanup */
+    /* a job holds the child's whole tree: on this server's exit, or on
+       an explicit kill, the grandchildren die with the shell instead
+       of surviving it as orphans. best-effort: a job-less child still
+       works, only without tree kill */
+    HANDLE hj = CreateJobObjectW(NULL, NULL);
+    if (hj) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof jeli);
+        jeli.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK; /* a child may opt out with
+                                              CREATE_BREAKAWAY_FROM_JOB */
+        if (SetInformationJobObject(hj, JobObjectExtendedLimitInformation,
+                                    &jeli, sizeof jeli) &&
+            AssignProcessToJobObject(hj, pi.hProcess))
+            p->hjob = hj;
+        else
+            CloseHandle(hj);
+    }
     p->out_r = out_r;
     p->err_r = err_r;
     p->pid = (long)GetProcessId(pi.hProcess);
@@ -707,6 +783,10 @@ static int proc_spawn(const char *cmdline, proc_rec_t *p) {
         return -1;
     }
     if (pid == 0) {
+        /* own process group, leader this pid: a signal to the group
+           reaches the whole tree, not the shell alone (the children
+           would be orphaned otherwise) */
+        setpgid(0, 0);
         /* stdin must not be ours (the json-rpc channel): the child reads
            /dev/null instead; each output stream gets its own pipe */
         int nul = open("/dev/null", O_RDONLY);
@@ -731,6 +811,8 @@ static int proc_spawn(const char *cmdline, proc_rec_t *p) {
     }
     close(out_pipe[1]);
     close(err_pipe[1]);
+    setpgid(pid, pid); /* races the child's own setpgid: one of the two
+                          wins, both end with the same group */
     p->pid = (long)pid;
     p->out_fd = out_pipe[0];
     p->err_fd = err_pipe[0];
@@ -874,6 +956,11 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
     }
     p->out_path = strdup(path);
     p->err_path = strdup(epath);
+    {
+        char bpath[BM_PATH_MAX];
+        proc_open_both(path, bpath, sizeof bpath, &p->both);
+        if (p->both) p->both_path = strdup(bpath);
+    }
     /* the cmdline goes verbatim into a sibling temp script: stem is
        the pair's path minus the ".stdout" suffix. a plain single
        command with no shell syntax skips the script and runs
@@ -915,10 +1002,15 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
         fclose(p->err);
         remove(p->err_path);
         free(p->err_path);
+        if (p->both) {
+            fclose(p->both);
+            remove(p->both_path);
+            free(p->both_path);
+        }
         free(p);
         return;
-    }
-    if (need_shell) {
+        }
+        if (need_shell) {
     memcpy(spath, path, slen - 7);
 #ifdef _WIN32
     memcpy(spath + slen - 7, ".ps1", 5);
@@ -961,10 +1053,15 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
         fclose(p->err);
         remove(p->err_path);
         free(p->err_path);
+        if (p->both) {
+            fclose(p->both);
+            remove(p->both_path);
+            free(p->both_path);
+        }
         free(p);
         return;
-    }
-    pthread_mutex_init(&p->m, NULL);
+        }
+        pthread_mutex_init(&p->m, NULL);
     int spawn_rc = proc_spawn(cmdline, p);
     proc_free_argv(p->exec_argv); /* child's exec already done or failed */
     p->exec_argv = NULL;
@@ -975,11 +1072,12 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
             TerminateProcess((HANDLE)p->hproc, 1);
             CloseHandle((HANDLE)p->hproc);
         }
+        if (p->hjob) CloseHandle((HANDLE)p->hjob);
         if (p->out_r) CloseHandle((HANDLE)p->out_r);
         if (p->err_r) CloseHandle((HANDLE)p->err_r);
 #else
         if (p->pid > 0) {
-            kill((pid_t)p->pid, SIGTERM);
+            kill(-(pid_t)p->pid, SIGTERM); /* whole group: setpgid ran */
             waitpid((pid_t)p->pid, NULL, 0);
         }
 #endif
@@ -991,6 +1089,11 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
         fclose(p->err);
         remove(p->err_path);
         free(p->err_path);
+        if (p->both) {
+            fclose(p->both);
+            remove(p->both_path);
+            free(p->both_path);
+        }
         if (p->script_path) {
             remove(p->script_path);
             free(p->script_path);
@@ -1041,11 +1144,12 @@ static proc_rec_t *proc_find(long long pid) {
 }
 
 /* "PID:<n>", "PID:<n>:stdout", "PID:<n>:stderr" -> malloc'd real path of
-   the process temp file, NULL when the path is not a PID path; the pid
-   was not spawned by this server or the path is malformed when err is
-   filled. Bare "PID:<n>" means BOTH streams: a merged snapshot file
-   <stem>.both is (re)written fresh on every call from the two stream
-   files - it is a regenerated snapshot, not kept by the process record */
+    the process temp file, NULL when the path is not a PID path; the pid
+    was not spawned by this server or the path is malformed when err is
+    filled. Bare "PID:<n>" means BOTH streams: the live <stem>.both file,
+    written in true arrival order by the reader thread. when that file
+    could not be opened at spawn time the fallback below rebuilds a
+    snapshot from the two stream files, in that order */
 static void pid_merge_streams(const char *opath, const char *epath,
                               const char *bpath) {
     FILE *b = fopen(bpath, "wb");
@@ -1096,7 +1200,10 @@ char *bm_pid_path(const char *path, char *err, size_t errsz) {
         return NULL;
     }
     if (!both) return strdup(stderr_sel ? p->err_path : p->out_path);
-    /* merged both-streams snapshot, rebuilt each call */
+    /* the merged file, live and in true arrival order; when its open
+       failed at spawn time the snapshot below is rebuilt from the two
+       stream files instead */
+    if (p->both_path) return strdup(p->both_path);
     size_t len = strlen(p->out_path); /* .../<stem>.stdout */
     if (len < 8 || strcmp(p->out_path + len - 7, ".stdout")) {
         if (err) snprintf(err, errsz, "unknown pid: PID:%lld", pid);
@@ -1227,7 +1334,22 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
         return;
     }
     if (sig == BMSIG_KILL) {
-        HANDLE h = p && p->hproc ? (HANDLE)p->hproc
+        /* own child with a job: the whole tree dies, grandchildren
+           included */
+        if (p && p->hjob) {
+            if (!TerminateJobObject((HANDLE)p->hjob, 1)) {
+                buf_clear(out);
+                buf_appendf(out, "TerminateJobObject failed on pid %lld "
+                                 "(error %lu)", pid,
+                            (unsigned long)GetLastError());
+                *is_error = true;
+                return;
+            }
+            buf_appendf(out, "pid %lld and its process tree "
+                             "force-terminated (exit code 1); no cleanup "
+                             "handlers ran", pid);
+            } else {
+            HANDLE h = p && p->hproc ? (HANDLE)p->hproc
                                  : OpenProcess(PROCESS_TERMINATE, FALSE,
                                                (DWORD)pid);
         if (!h) {
@@ -1251,7 +1373,8 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
         }
         buf_appendf(out, "pid %lld force-terminated (exit code 1); no "
                          "cleanup handlers ran", pid);
-    } else {
+        }
+        } else {
         /* ctrl events: only our own children - they are the only targets
            with a known process group; needs a shared console too */
         if (!p || !p->hproc) {
@@ -1280,7 +1403,11 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
     static const int nums[BMSIG_N] = {
         SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGKILL
     };
-    if (kill(p ? (pid_t)p->pid : (pid_t)pid, nums[sig]) != 0) {
+    /* own children lead their process group: the signal reaches the
+       whole tree, grandchildren included. a foreign pid gets the plain
+       single-process signal: its group is unknown and may be shared */
+    pid_t target = p ? -(pid_t)p->pid : (pid_t)pid;
+    if (kill(target, nums[sig]) != 0) {
         buf_clear(out);
         const char *why = errno == ESRCH ? "no such process"
                         : errno == EPERM ? "permission denied"
@@ -1291,10 +1418,12 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
     }
     if (p) proc_reap(p);
     if (p && p->exited)
-        buf_appendf(out, "signal %s sent to pid %lld; it exited with "
-                         "code %d", signame, pid, p->exit_code);
+        buf_appendf(out, "signal %s sent to pid %lld and its process "
+                         "group; it exited with code %d",
+                    signame, pid, p->exit_code);
     else
-        buf_appendf(out, "signal %s sent to pid %lld", signame, pid);
+        buf_appendf(out, "signal %s sent to pid %lld%s", signame, pid,
+                    p ? " and its process group" : "");
 #endif
     bm_sanitize_utf8(out);
 }

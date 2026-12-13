@@ -340,6 +340,19 @@ void tool_files_search(const cJSON *a, buf_t *o, bool *e) {
     tool_files(a, o, e, true, true, rec_bool(a, "show_hidden_files", false));
 }
 
+/* process output lines carry an "HH:MM:SS: " stamp from the reader;
+   strip it when the bytes match, else leave the line alone */
+static void strip_hms(const char **s, size_t *len) {
+    const char *b = *s;
+    if (*len < 10 || b[2] != ':' || b[5] != ':' || b[8] != ':' ||
+        b[9] != ' ')
+        return;
+    for (int i = 0; i < 8; i++)
+        if (i != 2 && i != 5 && (b[i] < '0' || b[i] > '9')) return;
+    *s += 10;
+    *len -= 10;
+}
+
 void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
     long long off = 0, count = -1;
@@ -371,6 +384,10 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
         free(path);
         path = pidp;
     }
+    /* PID pseudo-paths read process output: the reader stamps each line
+       "HH:MM:SS: " there; stripping it leaves the bare payload plus the
+       line number, no double prefix */
+    bool strip_ts = pidp != NULL;
     struct stat st;
     if (stat(path, &st) || !S_ISREG(st.st_mode)) {
         buf_clear(out);
@@ -461,7 +478,10 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
             if (lno >= first_line && lno <= last_line) {
                 if (!first) buf_append_byte(out, '\n');
                 buf_appendf(out, "%llu: ", lno + 1);
-                buf_append(out, b.data + start, len);
+                const char *ls = b.data + start;
+                size_t ll = len;
+                if (strip_ts) strip_hms(&ls, &ll);
+                buf_append(out, ls, ll);
                 first = false;
             }
             lno++;
@@ -474,13 +494,16 @@ void tool_file_read(const cJSON *args, buf_t *out, bool *is_error) {
         if (lno >= first_line && lno <= last_line) {
             if (!first) buf_append_byte(out, '\n');
             buf_appendf(out, "%llu: ", lno + 1);
-            buf_append(out, b.data + start, len);
+            const char *ls = b.data + start;
+            size_t ll = len;
+            if (strip_ts) strip_hms(&ls, &ll);
+            buf_append(out, ls, ll);
+            }
+            lno++;
         }
-        lno++;
-    }
-    buf_free(&b);
-    free(path);
-}
+        buf_free(&b);
+        free(path);
+        }
 
 void tool_file_create(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
