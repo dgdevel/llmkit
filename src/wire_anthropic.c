@@ -289,6 +289,11 @@ static bool ant_build_body(awire_t *w, engine_t *e, cJSON **err) {
                                  : NULL);
         }
         buf_append_byte(b, ']');
+        /* parallel tool use is always off: one call per turn keeps every
+           edit grounded on the state the previous one left */
+        buf_append_str(b,
+                       ",\"tool_choice\":{\"type\":\"auto\","
+                       "\"disable_parallel_tool_use\":true}");
     }
 
     /* sampling fields in requirements sec.4 order; max_tokens is pulled to the

@@ -381,6 +381,8 @@ static void test_prefix_invariant(void) {
     tr_add(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}");
     wire_t *w = wire_openai_new(PROTO_OPENAI);
     check(w->build(w, e) == 0, "openai build 1");
+    check(strstr(w->last_body.data, "\"parallel_tool_calls\":false") != NULL,
+          "openai: parallel tool calls off with tools");
     buf_t p1;
     buf_init(&p1);
     body_messages(w->last_body.data, &p1);
@@ -465,6 +467,23 @@ static void test_prefix_invariant(void) {
     engine_free(e);
     cap_reset(&cap);
 
+    /* no tools: the parallel flag is not sent (it would be a protocol
+       error on endpoints that reject it without a tools array) */
+    {
+        engine_t *ne = engine_new(cap_fn, &cap);
+        feed_line(ne, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x/v1\",\"model\":\"m\","
+                     "\"inference_options\":{\"stream\":false}}");
+        tr_add(ne, "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}");
+        wire_t *nw = wire_openai_new(PROTO_OPENAI);
+        nw->build(nw, ne);
+        check(strstr(nw->last_body.data, "parallel_tool_calls") == NULL,
+              "openai: no parallel flag without tools");
+        nw->destroy(nw);
+        engine_free(ne);
+        cap_reset(&cap);
+    }
+
     /* ---- openai_responses ---- */
     e = engine_new(cap_fn, &cap);
     feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai_responses\","
@@ -488,9 +507,11 @@ static void test_prefix_invariant(void) {
     add_tool(e, "fs.list", "list files");
     w->build(w, e);
     check(strstr(w->last_body.data,
-                 "\"tools\":[{\"type\":\"function\",\"name\":\"fs.list\"") !=
-              NULL,
+                  "\"tools\":[{\"type\":\"function\",\"name\":\"fs.list\"") !=
+                  NULL,
           "responses: flat tool carries the function discriminator");
+    check(strstr(w->last_body.data, "\"parallel_tool_calls\":false") != NULL,
+          "responses: parallel tool calls off with tools");
 
     tr_add(e, "{\"type\":\"thinking\",\"text\":\"hmm\",\"partial\":false,"
         "\"signature\":\"{\\\"type\\\":\\\"reasoning\\\",\\\"x\\\":1}\"}");
@@ -560,6 +581,9 @@ static void test_prefix_invariant(void) {
         "{\"type\":\"text\",\"text\":\"q1b\"}]}");
     wire_t *aw = wire_anthropic_new();
     check(aw->build(aw, e) == 0, "anthropic build ok");
+    check(strstr(aw->last_body.data,
+                 "\"disable_parallel_tool_use\":true") != NULL,
+          "anthropic: parallel tool use off with tools");
     check(strstr(aw->last_body.data, "\"max_tokens\":100") != NULL,
           "anthropic: max_tokens present");
     check(strstr(aw->last_body.data, "\"type\":\"text\",\"text\":\"q1\"},{"
@@ -621,7 +645,7 @@ static void test_prefix_invariant(void) {
     add_tool(e2, "fs.list", "list");
     wire_t *aw2 = wire_anthropic_new();
     check(aw2->build(aw2, e2) == 0, "anthropic: thinking_budget < max_tokens ok");
-    check(strstr(aw2->last_body.data, "tool_use") == NULL,
+    check(strstr(aw2->last_body.data, "\"type\":\"tool_use\"") == NULL,
           "anthropic: unsigned thinking omits tool records");
     check(strstr(aw2->last_body.data, "tool_result") == NULL,
           "anthropic: tool responses omitted with them");
@@ -2930,7 +2954,7 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
                 "\"oldString\":\"beta\\n  gamma\",\"newString\":\"b:\\n  x\","
-                "\"line_number\":5}", &ie);
+                "\"start_line\":5}", &ie);
     check(!ie && t && strstr(t, "replaced lines 2-3"),
           "builtin: file_edit tolerance + span");
     free(t);
@@ -2943,7 +2967,7 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/notes.txt\","
                 "\"oldString\":\"nowhere to be found\",\"newString\":\"x\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(ie && t && strstr(t, "not found"),
           "builtin: file_edit no match is an error");
     free(t);
@@ -2954,7 +2978,7 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/crlf.txt\","
                 "\"oldString\":\"crlf two\",\"newString\":\"second\","
-                "\"line_number\":2}", &ie);
+                "\"start_line\":2}", &ie);
     check(!ie && t && strstr(t, "replaced line 2"),
           "builtin: file_edit in a crlf file");
     free(t);
@@ -2971,14 +2995,14 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/tol.txt\","
                 "\"oldString\":\"one\",\"newString\":\"ONE\","
-                "\"line_number\":6}", &ie);
+                "\"start_line\":6}", &ie);
     check(!ie && t && strstr(t, "replaced line 1"),
           "builtin: file_edit matches five lines away");
     free(t);
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/tol.txt\","
                 "\"oldString\":\"one\",\"newString\":\"ONE\","
-                "\"line_number\":7}", &ie);
+                "\"start_line\":7}", &ie);
     check(ie && t && strstr(t, "not found"),
           "builtin: file_edit stops at five lines");
     free(t);
@@ -2992,14 +3016,14 @@ static void test_builtin(void) {
                 "{\"path\":\"/tmp/llmkit-test-builtin/ws.txt\","
                 "\"oldString\":\"    if x: return 1\","
                 "\"newString\":\"    if y: return 9\","
-                "\"line_number\":2}", &ie);
+                "\"start_line\":2}", &ie);
     check(!ie && t && strstr(t, "replaced line 2"),
           "builtin: file_edit tolerates tab/space drift");
     free(t);
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/ws.txt\","
                 "\"oldString\":\"def  f():\",\"newString\":\"def g():\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(!ie && t && strstr(t, "replaced line 1"),
           "builtin: file_edit tolerates doubled spaces");
     free(t);
@@ -3014,19 +3038,19 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/ws.txt\","
                 "\"oldString\":\"def g ():\",\"newString\":\"x\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(ie && t && strstr(t, "not found"),
           "builtin: file_edit does not glue tokens apart");
     free(t);
 
-    /* line_number optional: a unique match is edited, a multiple match
+    /* start_line optional: a unique match is edited, a multiple match
        lists the line numbers and changes nothing */
     write_file("/tmp/llmkit-test-builtin/opt.txt", "one\ntwo\nthree\n");
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
                 "\"oldString\":\"two\",\"newString\":\"TWO\"}", &ie);
     check(!ie && t && strstr(t, "replaced line 2"),
-          "builtin: file_edit unique match without line_number");
+          "builtin: file_edit unique match without start_line");
     free(t);
     write_file("/tmp/llmkit-test-builtin/opt.txt",
                "dup\ndup\nother\ndup\n");
@@ -3034,7 +3058,7 @@ static void test_builtin(void) {
                 "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
                 "\"oldString\":\"dup\",\"newString\":\"x\"}", &ie);
     check(ie && t && strstr(t, "found at lines 1, 2, 4") &&
-              strstr(t, "pass line_number"),
+              strstr(t, "pass start_line"),
           "builtin: file_edit multiple matches list line numbers");
     free(t);
     {
@@ -3045,10 +3069,10 @@ static void test_builtin(void) {
     }
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/opt.txt\","
-                "\"oldString\":\"dup\",\"newString\":\"x\",\"line_number\":4}",
+                "\"oldString\":\"dup\",\"newString\":\"x\",\"start_line\":4}",
                 &ie);
     check(!ie && t && strstr(t, "replaced line 4"),
-          "builtin: file_edit line_number picks among matches");
+          "builtin: file_edit start_line picks among matches");
     free(t);
 
     /* a literal match wins over a relaxed one even when the relaxed
@@ -3057,7 +3081,7 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/lit.txt\","
                 "\"oldString\":\"foo bar\",\"newString\":\"FOO\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(!ie && t && strstr(t, "replaced line 2"),
           "builtin: file_edit prefers the literal match");
     free(t);
@@ -3074,7 +3098,7 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/pad.txt\","
                 "\"oldString\":\" \\na\\nb\\n\\n\",\"newString\":\"A\\nB\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(!ie && t && strstr(t, "replaced lines 1-2"),
           "builtin: file_edit drops padded blank lines");
     free(t);
@@ -3090,9 +3114,72 @@ static void test_builtin(void) {
     t = bc_call("file_edit",
                 "{\"path\":\"/tmp/llmkit-test-builtin/keep.txt\","
                 "\"oldString\":\"a\\n\\nb\",\"newString\":\"A\\n\\nB\","
-                "\"line_number\":1}", &ie);
+                "\"start_line\":1}", &ie);
     check(!ie && t && strstr(t, "replaced lines 1-3"),
           "builtin: file_edit keeps an inner blank line");
+    free(t);
+
+    /* partial lines: the old block's first line is the tail of a file
+       line, its last the head of another; the untouched parts stay */
+    write_file("/tmp/llmkit-test-builtin/part.txt",
+               "int x = alpha(1) + 3;\n    beta(k); /* keep */\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/part.txt\","
+                "\"oldString\":\"alpha(1) + 3;\\n    beta(k);\","
+                "\"newString\":\"ALPHA(2);\\nBETA(k);\","
+                "\"start_line\":1}", &ie);
+    check(!ie && t && strstr(t, "replaced lines 1-2"),
+          "builtin: file_edit partial tail and head match");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/part.txt", got, sizeof got);
+        check(!strcmp(got, "int x = ALPHA(2);\nBETA(k); /* keep */\n"),
+              "builtin: file_edit keeps text around a partial match");
+    }
+    /* one old line matching inside one file line: only the middle goes */
+    write_file("/tmp/llmkit-test-builtin/mid.txt", "a = old_value + 1;\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/mid.txt\","
+                "\"oldString\":\"old_value\",\"newString\":\"new_value\"}", &ie);
+    check(!ie && t && strstr(t, "replaced line 1"),
+          "builtin: file_edit single line tail+head match");
+    free(t);
+    {
+        char got[64];
+        slurp_file("/tmp/llmkit-test-builtin/mid.txt", got, sizeof got);
+        check(!strcmp(got, "a = new_value + 1;\n"),
+              "builtin: file_edit replaces only the matched middle");
+    }
+
+    /* indentation is not part of the match and the new block adopts the
+       file's own indent whatever the argument used */
+    write_file("/tmp/llmkit-test-builtin/ind.txt",
+               "top:\n\t\tdeep(1);\n\t\t\tdeeper(2);\nafter;\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/ind.txt\","
+                "\"oldString\":\"deep(1);\\n        deeper(2);\","
+                "\"newString\":\"deep(9);\\n    deeper(8);\","
+                "\"start_line\":2}", &ie);
+    check(!ie && t && strstr(t, "replaced lines 2-3"),
+          "builtin: file_edit ignores indentation to match");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/ind.txt", got, sizeof got);
+        check(!strcmp(got,
+                      "top:\n\t\tdeep(9);\n\t\t\tdeeper(8);\nafter;\n"),
+              "builtin: file_edit re-indents the new block");
+    }
+
+    /* line_number stays accepted as the deprecated alias */
+    write_file("/tmp/llmkit-test-builtin/alias.txt", "one\ntwo\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/alias.txt\","
+                "\"oldString\":\"two\",\"newString\":\"TWO\",\"line_number\":2}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced line 2"),
+          "builtin: file_edit line_number alias still works");
     free(t);
 
     write_file("/tmp/llmkit-test-builtin/gone.txt", "bye\n");

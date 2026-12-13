@@ -82,7 +82,7 @@ static const arg_def_t ARGS_file_edit[] = {
     {"path", "string", prompt_mcp_file_edit_arguments_path, true},
     {"oldString", "string", prompt_mcp_file_edit_arguments_oldString, true},
     {"newString", "string", prompt_mcp_file_edit_arguments_newString, true},
-    {"line_number", "integer", prompt_mcp_file_edit_arguments_line_number,
+    {"start_line", "integer", prompt_mcp_file_edit_arguments_start_line,
      false},
 };
 static const arg_def_t ARGS_file_delete[] = {

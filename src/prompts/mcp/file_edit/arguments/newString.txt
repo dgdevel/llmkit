@@ -1,1 +1,1 @@
-replacement text
+Replacement text. Its first line lands on the replaced line's indentation, further lines keep their indent relative to the first

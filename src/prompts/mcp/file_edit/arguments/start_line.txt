@@ -1,0 +1,1 @@
+1-based line where the old block starts (nearest match within 5 lines wins); optional, needed when oldString matches more than once

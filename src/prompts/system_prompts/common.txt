@@ -24,6 +24,7 @@ DO Prefer relative paths if no system-wide access is needed.
 DO NOT recurse subdirectories without a regex filter.
 DO limit `file_edit` to changed lines; split edits in multiple calls with 10-15 lines max changes per call, no split for new lines to add.
 BEWARE `file_edit` can shift line numbers, account for it in batched usage.
+DO issue one tool call per turn and wait for its result: never batch dependent edits, read again before the next.
 BEWARE `file_delete` is irreversible.
 DO NOT `process_exec` for trivial call to other tools: `files_search` instead of exec `grep`, `cp` instead of `file_copy`, `mv` instead of `file_move`, `rm` instead of `file_delete`.
 

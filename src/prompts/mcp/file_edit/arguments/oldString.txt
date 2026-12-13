@@ -1,1 +1,1 @@
-Text to find
+Exact text to replace. First line may be the tail of a file line, last line may be its head; leading indentation is ignored

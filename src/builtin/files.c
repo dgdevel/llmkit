@@ -1246,36 +1246,213 @@ static bool line_blank(const fline_t *l) {
     return bm_lead_ws(l->s, l->len) == l->len;
 }
 
-/* does the nol-line block starting at fl[idx] match the argument's lines? */
-static bool block_match(const fline_t *fl, long long idx, size_t nfl,
-                        const fline_t *ol, size_t nol, bool collapse) {
-    if (idx < 0 || (size_t)idx + nol > nfl) return false;
-    for (size_t k = 0; k < nol; k++) {
-        const fline_t *a = &fl[(size_t)idx + k];
-        if (collapse) {
-            if (!line_eq_ws(a->s, a->len, ol[k].s, ol[k].len)) return false;
-        } else if (!line_eq_trim(a, ol[k].s, ol[k].len)) {
+/* how one old line may sit inside one file line: covering it fully,
+   closing it (tail: the match starts at a token boundary), or opening
+   it (head: the match ends at a token boundary) */
+typedef enum { LM_WHOLE, LM_TAIL, LM_HEAD, LM_MID } line_mode_t;
+
+/* where an oldString block matched the file: byte offsets into the
+   first and last matched file lines plus which partial mode fired */
+typedef struct {
+    size_t mso;      /* match start offset in the first file line */
+    size_t meo;      /* match end offset in the last file line */
+    bool tail_first; /* the first line matched as a tail */
+    bool head_last;  /* the last line matched as a head */
+} block_match_t;
+
+/* normalized copy of a line (leading/trailing runs dropped, internal
+   runs collapsed); out must hold at least len bytes */
+static size_t norm_copy(const char *s, size_t len, char *out) {
+    norm_t p = { s, len, 0, false };
+    unsigned char c;
+    size_t n = 0;
+    while (norm_next(&p, &c)) out[n++] = (char)c;
+    return n;
+}
+
+/* does one file line match one old line in the given mode? on success
+   the match start/end offsets (into the file line) come back */
+static bool line_match_mode(const fline_t *a, const fline_t *b, line_mode_t m,
+                            bool collapse, size_t *mso, size_t *meo) {
+    size_t al = bm_lead_ws(a->s, a->len);
+    size_t at = bm_trail_ws(a->s + al, a->len - al);
+    size_t core = a->len - at; /* end of the file line's content */
+    size_t bl = bm_lead_ws(b->s, b->len);
+    size_t bt = bm_trail_ws(b->s + bl, b->len - bl);
+    size_t bpos = bl, blen = b->len - bl - bt;
+    if (!blen) { /* a blank old line matches a blank file line, whole */
+        if (m != LM_WHOLE || core != al) return false;
+        *mso = al;
+        *meo = core;
+        return true;
+    }
+    if (!collapse) {
+        if (m == LM_WHOLE) {
+            if (!line_eq_trim(a, b->s, b->len)) return false;
+            *mso = al;
+            *meo = core;
+            return true;
+        }
+        if (blen > core - al) return false;
+        if (m == LM_TAIL) {
+            size_t pos = core - blen;
+            if (pos && !bm_is_ws(a->s[pos - 1])) return false;
+            if (memcmp(a->s + pos, b->s + bpos, blen)) return false;
+            *mso = pos;
+            *meo = core;
+            return true;
+        }
+        if (m == LM_HEAD) {
+            if (memcmp(a->s + al, b->s + bpos, blen)) return false;
+            size_t e = al + blen;
+            if (e < core && !bm_is_ws(a->s[e])) return false;
+            *mso = al;
+            *meo = e;
+            return true;
+        }
+        if (m == LM_MID) {
+            /* inside the line: both edges at token boundaries */
+            if (core - al < blen) return false;
+            for (size_t pos = al + 1; pos + blen < core; pos++) {
+                if (!bm_is_ws(a->s[pos - 1]) || !bm_is_ws(a->s[pos + blen]))
+                    continue;
+                if (memcmp(a->s + pos, b->s + bpos, blen)) continue;
+                *mso = pos;
+                *meo = pos + blen;
+                return true;
+            }
             return false;
         }
+        return false;
+    }
+    /* collapsed-whitespace pass: compare normalized forms; a partial
+       match scans the file line's token-boundary positions. at least one
+       byte is asked of malloc: a zero-length request may return NULL */
+    char *fn = malloc(a->len + 1), *bn = malloc(b->len + 1);
+    if (!fn || !bn) {
+        free(fn);
+        free(bn);
+        return false;
+    }
+    size_t bn_len = norm_copy(b->s, b->len, bn);
+    bool ok = false;
+    if (m == LM_WHOLE) {
+        ok = line_eq_ws(a->s, a->len, b->s, b->len);
+        if (ok) {
+            *mso = al;
+            *meo = core;
+        }
+    } else if (m == LM_TAIL) {
+        for (size_t pos = al; pos <= core && !ok; pos++) {
+            if (pos && !bm_is_ws(a->s[pos - 1])) continue;
+            size_t flen = norm_copy(a->s + pos, core - pos, fn);
+            if (flen == bn_len && !memcmp(fn, bn, flen)) {
+                *mso = pos;
+                *meo = core;
+                ok = true;
+            }
+        }
+    } else if (m == LM_HEAD) {
+        for (size_t e = al + 1; e <= core && !ok; e++) {
+            if (e < core && !bm_is_ws(a->s[e])) continue;
+            size_t flen = norm_copy(a->s + al, e - al, fn);
+            if (flen == bn_len && !memcmp(fn, bn, flen)) {
+                *mso = al;
+                *meo = e;
+                ok = true;
+            }
+        }
+    } else if (m == LM_MID) {
+        for (size_t pos = al + 1; pos < core && !ok; pos++) {
+            if (!bm_is_ws(a->s[pos - 1])) continue;
+            for (size_t e = core - 1; e > pos; e--) {
+                if (!bm_is_ws(a->s[e])) continue;
+                size_t flen = norm_copy(a->s + pos, e - pos, fn);
+                if (flen == bn_len && !memcmp(fn, bn, flen)) {
+                    *mso = pos;
+                    *meo = e;
+                    ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    free(fn);
+    free(bn);
+    return ok;
+}
+
+/* does the nol-line block starting at fl[idx] match the argument's
+   lines? a single old line may match a file line whole, as its tail or
+   as its head; with several lines, the first matches whole or tail, the
+   last whole or head, interior lines whole only. on success the match
+   offsets come back through bm (may be NULL) */
+static bool block_match(const fline_t *fl, long long idx, size_t nfl,
+                        const fline_t *ol, size_t nol, bool collapse,
+                        block_match_t *bm) {
+    if (idx < 0 || (size_t)idx + nol > nfl) return false;
+    size_t mso = 0, meo = 0;
+    bool tail_first = false, head_last = false;
+    for (size_t k = 0; k < nol; k++) {
+        const fline_t *a = &fl[(size_t)idx + k];
+        line_mode_t modes[4];
+        size_t nm = 0;
+        if (nol == 1) {
+            modes[nm++] = LM_WHOLE;
+            modes[nm++] = LM_TAIL;
+            modes[nm++] = LM_HEAD;
+            modes[nm++] = LM_MID;
+        } else if (k == 0) {
+            modes[nm++] = LM_WHOLE;
+            modes[nm++] = LM_TAIL;
+        } else if (k == nol - 1) {
+            modes[nm++] = LM_WHOLE;
+            modes[nm++] = LM_HEAD;
+        } else {
+            modes[nm++] = LM_WHOLE;
+        }
+        bool ok = false;
+        for (size_t mi = 0; mi < nm && !ok; mi++) {
+            size_t s = 0, e = 0;
+            if (line_match_mode(a, &ol[k], modes[mi], collapse, &s, &e)) {
+                ok = true;
+                if (k == 0) {
+                    mso = s;
+                    tail_first = modes[mi] == LM_TAIL || modes[mi] == LM_MID;
+                }
+                if (k == nol - 1) {
+                    meo = e;
+                    head_last = modes[mi] == LM_HEAD || modes[mi] == LM_MID;
+                }
+            }
+        }
+        if (!ok) return false;
+    }
+    if (bm) {
+        bm->mso = mso;
+        bm->meo = meo;
+        bm->tail_first = tail_first;
+        bm->head_last = head_last;
     }
     return true;
 }
 
-/* start line of the first matching block: around line_number (1-based,
+/* start line of the first matching block: around start_line (1-based,
    +/-5 tolerance, nearest candidate first), or the whole file when
-   line_number is 0 */
-static long long block_find(const fline_t *fl, size_t nfl, long long line_number,
-                            const fline_t *ol, size_t nol, bool collapse) {
+   start_line is 0 */
+static long long block_find(const fline_t *fl, size_t nfl, long long start_line,
+                            const fline_t *ol, size_t nol, bool collapse,
+                            block_match_t *bm) {
     static const long long order[11] = { 0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5 };
-    if (line_number > 0) {
+    if (start_line > 0) {
         for (size_t ci = 0; ci < 11; ci++) {
-            long long idx = line_number - 1 + order[ci];
-            if (block_match(fl, idx, nfl, ol, nol, collapse)) return idx;
+            long long idx = start_line - 1 + order[ci];
+            if (block_match(fl, idx, nfl, ol, nol, collapse, bm)) return idx;
         }
         return -1;
     }
     for (size_t i = 0; i + nol <= nfl; i++)
-        if (block_match(fl, (long long)i, nfl, ol, nol, collapse))
+        if (block_match(fl, (long long)i, nfl, ol, nol, collapse, bm))
             return (long long)i;
     return -1;
 }
@@ -1288,7 +1465,7 @@ static size_t block_find_all(const fline_t *fl, size_t nfl, const fline_t *ol,
                              size_t cap) {
     size_t n = 0;
     for (size_t i = 0; i + nol <= nfl; i++)
-        if (block_match(fl, (long long)i, nfl, ol, nol, collapse)) {
+        if (block_match(fl, (long long)i, nfl, ol, nol, collapse, NULL)) {
             if (n < cap) hits[n] = (long long)i;
             n++;
         }
@@ -1298,7 +1475,7 @@ static size_t block_find_all(const fline_t *fl, size_t nfl, const fline_t *ol,
 void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
     const char *olds = NULL, *news = NULL;
-    long long line_number = 0;
+    long long start_line = 0;
     if (!(path = bm_need_path(args, "path", out)) ||
         !bm_need_str(args, "oldString", &olds, out) ||
         !bm_need_str(args, "newString", &news, out)) {
@@ -1306,8 +1483,18 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         *is_error = true;
         return;
     }
-    if (cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(args, "line_number")) &&
-        !bm_need_int(args, "line_number", &line_number, out)) {
+    if (cJSON_IsNumber(
+            cJSON_GetObjectItemCaseSensitive(args, "start_line")) &&
+        !bm_need_int(args, "start_line", &start_line, out)) {
+        free(path);
+        *is_error = true;
+        return;
+    }
+    if (!cJSON_IsNumber(
+            cJSON_GetObjectItemCaseSensitive(args, "start_line")) &&
+        cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(args,
+                                                        "line_number")) &&
+        !bm_need_int(args, "line_number", &start_line, out)) {
         free(path);
         *is_error = true;
         return;
@@ -1324,9 +1511,9 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         *is_error = true;
         goto done;
     }
-    if (line_number < 0) {
+    if (start_line < 0) {
         buf_clear(out);
-        buf_append_str(out, "line_number must not be negative");
+        buf_append_str(out, "start_line must not be negative");
         *is_error = true;
         goto done;
     }
@@ -1366,9 +1553,9 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
 
     /* matching passes, in order: the block as sent, the block as sent with
        internal whitespace runs collapsed, then each of those with the
-       block's padded blank leading and trailing lines dropped. A literal
+       block's padded blank leading and trailing lines dropped. a literal
        match anywhere beats a relaxed one; inside a pass, the candidate
-       closest to line_number wins. */
+       closest to start_line wins. */
     size_t sk = 0, sn = nol;
     while (sn && line_blank(&ol[sk])) {
         sk++;
@@ -1380,20 +1567,22 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
 
     long long found = -1;
     size_t mnl = nol;
+    block_match_t bmt = { 0, 0, false, false };
     for (size_t pass = 0; pass < npass && found < 0; pass++) {
         bool use_stripped = pass >= 2;
         const fline_t *cl = use_stripped ? ol + sk : ol;
         size_t cn = use_stripped ? sn : nol;
-        if (line_number > 0) {
-            found = block_find(fl, nfl, line_number, cl, cn, pass % 2 == 1);
+        if (start_line > 0) {
+            found = block_find(fl, nfl, start_line, cl, cn, pass % 2 == 1, &bmt);
         } else {
-            /* no line_number: all matches of the pass, the first pass
-               with any hit wins and its match count decides */
+            /* no start_line: all matches of the pass, the first pass with
+               any hit wins and its match count decides */
             long long hits[64];
             size_t nhits = block_find_all(fl, nfl, cl, cn, pass % 2 == 1,
                                           hits, 64);
             if (nhits == 1) {
                 found = hits[0];
+                block_match(fl, found, nfl, cl, cn, pass % 2 == 1, &bmt);
             } else if (nhits > 1) {
                 free(fl);
                 free(ol);
@@ -1404,7 +1593,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                 for (size_t h = 0; h < nhits && h < 64; h++)
                     buf_appendf(out, "%s%lld", h ? ", " : "", hits[h] + 1);
                 if (nhits > 64) buf_append_str(out, ", ...");
-                buf_appendf(out, " in %s: pass line_number", path);
+                buf_appendf(out, " in %s: pass start_line", path);
                 *is_error = true;
                 goto done;
             }
@@ -1417,10 +1606,10 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         free(nl);
         buf_free(&b);
         buf_clear(out);
-        if (line_number > 0)
+        if (start_line > 0)
             buf_appendf(out,
                         "oldString not found at line %lld (tolerance 5) in %s",
-                        line_number, path);
+                        start_line, path);
         else
             buf_appendf(out, "oldString not found in %s", path);
         *is_error = true;
@@ -1428,12 +1617,23 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     }
 
     /* indentation: base whitespace of the first replaced line, new block
-       shifted so its first line lands on that column */
+       shifted so its first line lands on that column; a tail match keeps
+       the file line's prefix, a head match its suffix */
     buf_t basews;
     buf_init(&basews);
     size_t base_len = bm_lead_ws(fl[found].s, fl[found].len);
     buf_append(&basews, fl[found].s, base_len);
     size_t first_len = nnl ? bm_lead_ws(nl[0].s, nl[0].len) : 0;
+    const char *prefix = NULL, *suffix = NULL;
+    size_t prefix_len = 0, suffix_len = 0;
+    if (nnl && bmt.tail_first && bmt.mso > base_len) {
+        prefix = fl[found].s + base_len;
+        prefix_len = bmt.mso - base_len;
+    }
+    if (nnl && bmt.head_last && bmt.meo < fl[found + mnl - 1].len) {
+        suffix = fl[found + mnl - 1].s + bmt.meo;
+        suffix_len = fl[found + mnl - 1].len - bmt.meo;
+    }
 
     buf_t nb;
     buf_init(&nb);
@@ -1448,22 +1648,32 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                              bm_lead_ws(nl[j].s, nl[j].len) == nl[j].len;
                 if (!blank) {
                     size_t lj = bm_lead_ws(nl[j].s, nl[j].len);
-                    if (lj >= first_len) {
+                    size_t rel = lj >= first_len ? lj - first_len : 0;
+                    if (j > 0 || !prefix_len) {
                         buf_append(&nb, basews.data, basews.len);
-                        for (size_t k = 0; k < lj - first_len; k++)
-                            buf_append_byte(&nb, ' ');
-                    } else {
-                        long long t = (long long)basews.len +
-                                      (long long)lj - (long long)first_len;
-                        if (t <= 0) {
-                            /* dedented past the margin: no indent */
-                        } else if ((size_t)t <= basews.len) {
-                            buf_append(&nb, basews.data, (size_t)t);
-                        } else {
-                            buf_append(&nb, basews.data, basews.len);
-                        }
+                        /* the relative indent follows the file's own unit:
+                           an all-tab base takes tabs (4 spaces each, up) */
+                        bool tabs = base_len && basews.data[base_len - 1] == '\t';
+                        for (size_t k = 0; k < base_len; k++)
+                            if (basews.data[k] != '\t') tabs = false;
+                        if (tabs)
+                            for (size_t k = 0; k < (rel + 3) / 4; k++)
+                                buf_append_byte(&nb, '\t');
+                        else
+                            for (size_t k = 0; k < rel; k++)
+                                buf_append_byte(&nb, ' ');
                     }
+                    if (j == 0 && prefix_len)
+                        buf_append(&nb, prefix, prefix_len);
                     buf_append(&nb, nl[j].s + lj, nl[j].len - lj);
+                    if (j + 1 == nnl && suffix_len)
+                        buf_append(&nb, suffix, suffix_len);
+                } else if (j == 0 && prefix_len) {
+                    buf_append(&nb, prefix, prefix_len);
+                    if (j + 1 == nnl && suffix_len)
+                        buf_append(&nb, suffix, suffix_len);
+                } else if (j + 1 == nnl && suffix_len) {
+                    buf_append(&nb, suffix, suffix_len);
                 }
                 /* terminator: inherit the corresponding original line's,
                    lines past the replaced block inherit its last line's;

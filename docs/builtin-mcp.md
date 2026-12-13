@@ -37,7 +37,7 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 | `files_search` | `path: string, regex: string, show_hidden_files: bool = false` | entries plus matching line numbers |
 | `file_read` | `path: string, lines_offset: int, lines_length: int` | the requested lines, each prefixed with its 1-based line number (`$line_number: $line_content`) |
 | `file_create` | `path: string, content: string, overwrite: bool = false` | confirmation |
-| `file_edit` | `path: string, oldString: string, newString: string, line_number: int = 0` | confirmation, or the matching line numbers when the match is ambiguous |
+| `file_edit` | `path: string, oldString: string, newString: string, start_line: int = 0` | confirmation, or the matching line numbers when the match is ambiguous |
 | `file_delete` | `path: string` | confirmation |
 | `file_copy` | `sourcepath: string, destpath: string, overwrite: bool = false` | confirmation |
 | `file_move` | `sourcepath: string, destpath: string, overwrite: bool = false` | confirmation |
@@ -142,11 +142,13 @@ The tool makes sure that the path is a regular textual file (same textual rule a
 
 Writes `content` to `path` and creates parent directories as needed. An existing file is an error unless `overwrite` is true. Directories are never overwritten.
 
-### file_edit(path, oldString, newString, line_number=0)
+### file_edit(path, oldString, newString, start_line=0)
 
-Searches `oldString` around `line_number` (1-based) with a tolerance of 5 lines. The closest match by distance wins. `line_number` is optional: without it the tool searches the whole file and edits when the match is unique; when `oldString` matches more than once the call fails listing the matching line numbers, repeat it with the `line_number` of the intended match. Matching compares each line with leading and trailing whitespace ignored. If that finds nothing, the search is retried with internal whitespace runs collapsed to a single space (a tab standing in for spaces, a doubled space for one). It is retried again with blank lines padded onto either end of the block dropped. A literal match anywhere wins over a relaxed one. The closest candidate wins inside one pass.
+Searches `oldString` around `start_line` (1-based) with a tolerance of 5 lines. The closest match by distance wins. `start_line` is optional: without it the tool searches the whole file and edits when the match is unique; when `oldString` matches more than once the call fails listing the matching line numbers, repeat it with the `start_line` of the intended match (`line_number` stays accepted as the old name of the argument).
 
-The replacement's indentation is adjusted to the replaced block. The new block keeps its internal relative indentation and is shifted so its first line lands on the column of the first replaced line. The text of `newString` itself is written verbatim. Line endings are preserved (`\n` and `\r\n`).
+Matching is line-based but the block's ends may be partial: the first line of `oldString` may be the tail of a file line (what precedes it on that line stays), the last line may be the head of a file line (what follows it stays), and a single-line `oldString` may sit inside one file line. A partial match always starts and ends at a token boundary (whitespace or the line's edge). Leading and trailing whitespace is ignored when comparing, and indentation plays no part in the match: `oldString` can be sent without its indent. If that finds nothing, the search is retried with internal whitespace runs collapsed to a single space (a tab standing in for spaces, a doubled space for one). It is retried again with blank lines padded onto either end of the block dropped. A literal match anywhere wins over a relaxed one. The closest candidate wins inside one pass.
+
+The replacement adopts the file's indentation: the first line of `newString` lands on the column of the first replaced line, whatever indent the argument carried, and the further lines keep their indent relative to their first (an all-tab base takes tabs, four spaces each). Around a partial match the untouched text of the file line is kept: what preceded the match on the first line and what followed it on the last. Line endings are preserved (`\n` and `\r\n`).
 
 ### file_delete(path)
 

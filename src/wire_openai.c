@@ -335,6 +335,8 @@ static void append_opt_str(buf_t *b, engine_t *e, const char *name,
     buf_append_jstr(b, f->valuestring);
 }
 
+/* the tools array; parallel tool calls are always off: one call per
+   turn keeps every edit grounded on the state the previous one left */
 static void append_tools(buf_t *b, engine_t *e, bool nested) {
     const tool_listing_t *tl = e->tools;
     if (!tl || !tl->n) return;
@@ -344,6 +346,7 @@ static void append_tools(buf_t *b, engine_t *e, bool nested) {
         append_tool_json(b, &tl->v[i], "parameters", nested, !nested, NULL);
     }
     buf_append_byte(b, ']');
+    buf_append_str(b, ",\"parallel_tool_calls\":false");
 }
 
 /* returns the stream flag */
