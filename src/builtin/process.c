@@ -26,13 +26,14 @@
    syntax, whose first word resolves to an executable file, is
    executed directly (execvp) with no temp script and no repeat
    line; everything else goes through the shell script as before.
-   The reply quotes at most five leading and five trailing lines,
-   each cut at 150 bytes (utf-8 safe) with a note. */
+   The reply quotes the last line only (cut at 150 bytes, utf-8
+   safe, with a note) and points at the PID:<pid>:stdout and
+   PID:<pid>:stderr pseudo-paths: file_read and files_search resolve
+   them to the temp files (bare PID:<pid> is a merged snapshot). */
 
 #define BM_PROC_WAIT_MS 120000 /* process_exec completion wait */
 #define BM_PROC_WAIT_MAX_S 600 /* process_wait timeout ceiling, seconds */
-#define BM_PROC_TAIL 5         /* lines quoted in the reply */
-#define BM_PROC_HEAD 5         /* leading lines quoted in the reply */
+#define BM_PROC_TAIL 5         /* last lines kept, oldest first */
 #define BM_PROC_QUOTE 150      /* bytes of a quoted line before a cut */
 #define BM_PROC_LINE_CAP 65536 /* one line's byte cap (newline floods) */
 
@@ -62,8 +63,6 @@ typedef struct proc_rec {
     unsigned long long nlines; /* nlines_out + nlines_err, both temp files */
     char *tail[BM_PROC_TAIL];  /* the last lines, oldest first */
     int ntail;
-    char *head[BM_PROC_HEAD];  /* the first lines, oldest first */
-    int nhead;
     char *out_path;            /* the temp file with stdout */
     char *err_path;            /* the temp file with stderr */
     char *script_path;         /* the temp script the cmdline lives in;
@@ -111,7 +110,6 @@ static void proc_emit(proc_rec_t *p, FILE *f, const char *s,
         fflush(f); /* live readers must see each line */
     }
     pthread_mutex_lock(&p->m);
-    if (p->nhead < BM_PROC_HEAD) p->head[p->nhead++] = strdup(ln.data);
     if (p->ntail == BM_PROC_TAIL) {
         free(p->tail[0]);
         memmove(p->tail, p->tail + 1, sizeof(char *) * (BM_PROC_TAIL - 1));
@@ -768,8 +766,7 @@ static void proc_quote(buf_t *out, const char *line, bool *cut) {
     *cut = true;
 }
 
-/* the shared reply body: state line, quoted output, temp file,
-   advice */
+/* the shared reply body: state line, last line, temp files, advice */
 static void proc_report(buf_t *out, proc_rec_t *p) {
     pthread_mutex_lock(&p->m);
     /* last output line for a quick glance */
@@ -777,7 +774,6 @@ static void proc_report(buf_t *out, proc_rec_t *p) {
     if (p->ntail > 0) last = p->tail[p->ntail - 1];
     if (p->exited) {
         buf_appendf(out, "PID %ld terminated.\n", p->pid);
-        buf_appendf(out, "Last line: %s\n", last);
         buf_appendf(out, "Exit Code: %d\n", p->exit_code);
         buf_appendf(out, "Duration: %.3fs\n",
                     (p->t_end ? p->t_end : mono_now()) - p->t_start);
@@ -786,47 +782,31 @@ static void proc_report(buf_t *out, proc_rec_t *p) {
                         p->script_path);
     } else {
         buf_appendf(out, "PID %ld is still running.\n", p->pid);
-        buf_appendf(out, "Last line: %s\n", last);
         buf_appendf(out, "Duration so far: %.3fs\n",
                     mono_now() - p->t_start);
     }
-    buf_append_str(out, "First and last five output lines:\n");
     bool cut = false;
-    for (int i = 0; i < p->nhead; i++) {
-        proc_quote(out, p->head[i], &cut);
-        buf_append_byte(out, '\n');
-    }
-    /* short output: head and tail overlap, so each line prints once */
-    int skip = 0;
-    if (p->nlines > (unsigned)BM_PROC_HEAD + (unsigned)BM_PROC_TAIL)
-        buf_appendf(out, "[... %llu lines omitted ...]\n",
-                    p->nlines - BM_PROC_HEAD - BM_PROC_TAIL);
-    else if (p->nhead + p->ntail > (int)p->nlines)
-        skip = p->nhead + p->ntail - (int)p->nlines;
-    for (int i = skip; i < p->ntail; i++) {
-        proc_quote(out, p->tail[i], &cut);
-        buf_append_byte(out, '\n');
-    }
+    buf_append_str(out, "Last line: ");
+    proc_quote(out, last, &cut);
+    buf_append_byte(out, '\n');
     if (cut)
         buf_appendf(out,
                     "Output was cut at 150 characters, see full output "
                     "file for full data\n");
-    if (cut || p->nlines > (unsigned)BM_PROC_HEAD + (unsigned)BM_PROC_TAIL) {
-        /* "currently" only makes sense while output can still grow */
-        buf_appendf(out,
-                    "Process output available in %s (%s%llu lines) and "
-                    "%s (%s%llu lines). Use file_read to get content.\n",
-                    p->out_path ? p->out_path : "?",
-                    p->exited ? "" : "currently ", p->nlines_out,
-                    p->err_path ? p->err_path : "?",
-                    p->exited ? "" : "currently ", p->nlines_err);
-    }
+    /* the output is reached through the PID pseudo-paths, not the temp
+       file names: the paths survive in the conversation, the files may
+       be cleaned up */
+    buf_appendf(out,
+                "Process output available in PID:%ld:stdout (%s%llu "
+                "lines) and PID:%ld:stderr (%s%llu lines): use them as "
+                "file_read or files_search path.\n",
+                p->pid, p->exited ? "" : "currently ", p->nlines_out,
+                p->pid, p->exited ? "" : "currently ", p->nlines_err);
     if (!p->exited)
         buf_append_str(out, "Use process_status or process_wait.\n");
     pthread_mutex_unlock(&p->m);
-}
-
-/* whether a pid exists on this machine, whoever spawned it. a zombie
+    }
+        /* whether a pid exists on this machine, whoever spawned it. a zombie
    still counts: only its parent can tell the difference, and a
    permission wall (eperm / access denied) proves one is there */
 static bool pid_exists(long long pid) {
@@ -1014,11 +994,10 @@ void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
         if (p->script_path) {
             remove(p->script_path);
             free(p->script_path);
-        }
-        for (int i = 0; i < p->nhead; i++) free(p->head[i]);
-        for (int i = 0; i < p->ntail; i++) free(p->tail[i]);
-        pthread_mutex_destroy(&p->m);
-        free(p);
+            }
+            for (int i = 0; i < p->ntail; i++) free(p->tail[i]);
+            pthread_mutex_destroy(&p->m);
+            free(p);
         buf_clear(out);
         buf_appendf(out, "process_exec failed: cannot spawn '%s'", cmdline);
         *is_error = true;

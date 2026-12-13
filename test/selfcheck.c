@@ -3766,19 +3766,22 @@ static void test_builtin(void) {
           "builtin: file_analyze needs a path");
     free(t);
 
-    /* process tools: completed reply, stream-stamped lines, head and
-       tail, temp file */
+    /* process tools: completed reply, last line quoted, PID pseudo-paths
+       named, no head/tail block */
     t = bc_call("process_exec", "{\"cmdline\":\"echo one; echo two\"}", &ie);
     check(!ie && t && strstr(t, "terminated.\n") &&
               strstr(t, "Exit Code: 0\n") &&
-              strstr(t, "Last line: ") &&
-              strstr(t, "First and last five output lines:\n") &&
-              strstr(t, ": one\n") && strstr(t, ": two\n") &&
+              strstr(t, "Last line: ") && strstr(t, ": two\n") &&
+              strstr(t, "Process output available in PID:") &&
+              strstr(t, ":stdout (2 lines) and PID:") &&
+              strstr(t, ":stderr (0 lines)") &&
+              strstr(t, "file_read or files_search path") &&
               strstr(t, "To repeat invocation use ") &&
               strstr(t, ".sh as cmdline.") &&
-              !strstr(t, "still running") && !strstr(t, "lines omitted") &&
-              !strstr(t, "Process output available"),
-          "builtin: process_exec completed reply with stamped lines");
+              !strstr(t, ": one\n") &&
+              !strstr(t, "still running") &&
+              !strstr(t, "First and last") && !strstr(t, "lines omitted"),
+              "builtin: process_exec completed reply quotes the last line only");
     free(t);
 
     t = bc_call("process_exec",
@@ -3788,49 +3791,52 @@ static void test_builtin(void) {
     check(!ie && t && strstr(t, "Exit Code: 0") &&
               !strstr(t, "To repeat invocation use ") &&
               !strstr(t, ".sh") &&
-              strstr(t, "First and last five output lines:\n") &&
-              strstr(t, ": 1\n") && strstr(t, ": 2\n") &&
-              strstr(t, ": 3\n") && strstr(t, ": 4\n") &&
-              strstr(t, ": 5\n") && strstr(t, "[... 2 lines omitted ...]\n") &&
-              strstr(t, ": 8\n") && strstr(t, ": 9\n") &&
-              strstr(t, ": 10\n") && strstr(t, ": 11\n") &&
-              strstr(t, ": 12\n") && !strstr(t, ": 6\n") &&
-              !strstr(t, ": 7\n") &&
-              strstr(t, "Process output available in") &&
-              strstr(t, " (12 lines) and ") &&
-              strstr(t, "(0 lines). Use file_read to get content.") &&
-              !strstr(t, "currently 12 lines"),
-          "builtin: process_exec quotes head, gap and tail");
-    {   /* the two temp files hold all twelve stamped stdout lines,
-           stderr file stays empty */
-        char path[512] = "", epath[512] = "";
-        char *pin = t ? strstr(t, "Process output available in ") : NULL;
-        if (pin)
-            sscanf(pin + 27, "%511s (%*[^)]) and %511s", path, epath);
-        FILE *pf = path[0] ? fopen(path, "r") : NULL;
-        FILE *ef = epath[0] ? fopen(epath, "r") : NULL;
+              strstr(t, "Last line: ") && strstr(t, ": 12\n") &&
+              !strstr(t, ": 1\n") && !strstr(t, ": 11\n") &&
+              strstr(t, ":stdout (12 lines) and PID:") &&
+              strstr(t, ":stderr (0 lines)") &&
+              !strstr(t, "currently 12 lines") &&
+              !strstr(t, "First and last") && !strstr(t, "lines omitted"),
+          "builtin: process_exec reply has no head/tail, names the PID paths");
+    {   /* the two streams hold all twelve stamped stdout lines, stderr
+            stays empty - read back through the PID pseudo-paths */
+        long long lpid = -1;
+        if (t) {
+            char *pp = strstr(t, "PID ");
+            if (pp) lpid = strtoll(pp + 4, NULL, 10);
+        }
+        char pargs[128];
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld:stdout\",\"offset\":0,\"length\":0}",
+                 lpid);
+        char *ot = lpid > 0 ? bc_call("file_read", pargs, &ie) : NULL;
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld:stderr\",\"offset\":0,\"length\":0}",
+                 lpid);
+        char *et = lpid > 0 ? bc_call("file_read", pargs, &ie) : NULL;
         unsigned lines = 0, elines = 0;
-        bool stamped = true, named = true;
-        size_t plen = strlen(path), elen = strlen(epath);
-        if (plen < 8 || strcmp(path + plen - 7, ".stdout")) named = false;
-        if (elen < 8 || strcmp(epath + elen - 7, ".stderr")) named = false;
-        if (pf) {
-            char lb[128];
-            while (fgets(lb, sizeof lb, pf)) {
-                lines++;
-                if (!(lb[2] == ':' && lb[5] == ':' && lb[8] == ':' &&
-                      lb[0] >= '0' && lb[9] == ' '))
-                    stamped = false;
-            }
-            fclose(pf);
+        bool stamped = true;
+        for (char *q = ot; q && *q; ) {
+            char *nl = strchr(q, '\n');
+            size_t ll = nl ? (size_t)(nl - q) : strlen(q);
+            lines++;
+            /* file_read numbers lines "N: "; the stamp "HH:MM:SS: " follows */
+            char *sp = strstr(q, ": ");
+            if (!sp || sp[2] < '0' || sp[2] > '9' || sp[4] != ':' ||
+                sp[7] != ':' || sp[10] != ':' || sp[11] != ' ')
+                stamped = false;
+            q = nl ? nl + 1 : q + ll;
         }
-        if (ef) {
-            char lb[128];
-            while (fgets(lb, sizeof lb, ef)) elines++;
-            fclose(ef);
+        for (char *q = et; q && *q; ) {
+            char *nl = strchr(q, '\n');
+            size_t ll = nl ? (size_t)(nl - q) : strlen(q);
+            elines++;
+            q = nl ? nl + 1 : q + ll;
         }
-        check(pf && ef && lines == 12 && elines == 0 && stamped && named,
+        check(ot && et && lpid > 0 && lines == 12 && elines == 0 && stamped,
               "builtin: process temp files split and stamped");
+        free(ot);
+        free(et);
     }
     free(t);
 
@@ -3839,7 +3845,7 @@ static void test_builtin(void) {
     t = bc_call("process_exec",
                 "{\"cmdline\":\"printf plain-%s-%s one two\"}", &ie);
     check(!ie && t && strstr(t, "Exit Code: 0") &&
-              strstr(t, ": plain-one-two\n") &&
+              strstr(t, "Last line: ") && strstr(t, ": plain-one-two\n") &&
               !strstr(t, "To repeat invocation use ") &&
               !strstr(t, ".sh"),
           "builtin: process_exec direct exec of a plain command");
@@ -3848,7 +3854,7 @@ static void test_builtin(void) {
     t = bc_call("process_exec",
                 "{\"cmdline\":\"echo   spaced\tout\"}", &ie);
     check(!ie && t && strstr(t, "Exit Code: 0") &&
-              strstr(t, ": spaced out\n") &&
+              strstr(t, "Last line: ") && strstr(t, ": spaced out\n") &&
               !strstr(t, "To repeat invocation use "),
           "builtin: process_exec direct exec collapses whitespace");
     free(t);
@@ -3892,80 +3898,75 @@ static void test_builtin(void) {
     }
     free(t);
 
-    /* five lines: shown whole, head and tail overlap, no gap - and
-       no temp-file note, nothing is hidden. (with head and tail at
-       five lines each the overlap holds up to ten lines; eight are
-       already covered above) */
+    /* the reply quotes the last line only: the earlier ones live in
+       the stream files, reached through the PID pseudo-paths */
     t = bc_call("process_exec",
                 "{\"cmdline\":"
                 "\"echo a; echo b; echo c; echo d; echo e\"}",
                 &ie);
     check(!ie && t && strstr(t, "Exit Code: 0") &&
-              strstr(t, ": a\n") && strstr(t, ": b\n") &&
-              strstr(t, ": c\n") && strstr(t, ": d\n") &&
-              strstr(t, ": e\n") && !strstr(t, "lines omitted") &&
-              !strstr(t, "Process output available"),
-          "builtin: process_exec short output shows every line once");
+              strstr(t, "Last line: ") && strstr(t, ": e\n") &&
+              !strstr(t, ": a\n") && !strstr(t, "lines omitted") &&
+              !strstr(t, "First and last") &&
+              strstr(t, ":stdout (5 lines) and PID:"),
+          "builtin: process_exec short output: last line plus the PID paths");
     free(t);
 
-    /* stderr lines land in the stderr temp file, stdout in its own */
+    /* stderr lines land in the stderr stream, stdout in its own; the
+       line counts name each stream's file */
     t = bc_call("process_exec",
                 "{\"cmdline\":\"echo toout; echo toerr 1>&2\"}", &ie);
-    check(!ie && t && strstr(t, ": toout\n") &&
-              strstr(t, ": toerr\n"),
-          "builtin: process_exec quotes both streams");
+    check(!ie && t && strstr(t, "Process output available in PID:") &&
+              strstr(t, ":stdout (1 lines) and PID:") &&
+              strstr(t, ":stderr (1 lines)"),
+          "builtin: process_exec names both output paths, one line each");
     free(t);
 
     t = bc_call("process_exec",
                 "{\"cmdline\":"
                 "\"seq 1 8; for i in $(seq 1 8); do echo e$i 1>&2; done\"}",
                 &ie);
-    check(!ie && t && strstr(t, "Process output available in") &&
-              strstr(t, " (8 lines) and ") &&
-              strstr(t, "(8 lines). Use file_read to get content."),
-          "builtin: process_exec names both output files");
-    {   /* eight lines each: each file holds only its own stream */
-        char path[512] = "", epath[512] = "";
-        char *pin = t ? strstr(t, "Process output available in ") : NULL;
-        unsigned lines = 0, elines = 0;
-        bool osplit = false, esplit = false;
-        if (pin)
-            sscanf(pin + 27, "%511s (%*[^)]) and %511s", path, epath);
-        FILE *pf = path[0] ? fopen(path, "r") : NULL;
-        FILE *ef = epath[0] ? fopen(epath, "r") : NULL;
-        if (pf) {
-            char lb[128];
-            while (fgets(lb, sizeof lb, pf)) {
-                lines++;
-                if (strstr(lb, ": 8\n")) osplit = true;
-            }
-            fclose(pf);
+    check(!ie && t && strstr(t, "Process output available in PID:") &&
+              strstr(t, ":stdout (8 lines) and PID:") &&
+              strstr(t, ":stderr (8 lines)"),
+          "builtin: process_exec names both output paths");
+    {   /* eight lines each: each PID path holds only its own stream */
+        long long lpid = -1;
+        if (t) {
+            char *pp = strstr(t, "PID ");
+            if (pp) lpid = strtoll(pp + 4, NULL, 10);
         }
-        if (ef) {
-            char lb[128];
-            while (fgets(lb, sizeof lb, ef)) {
-                elines++;
-                if (strstr(lb, ": e8\n")) esplit = true;
-            }
-            fclose(ef);
-        }
-        check(pf && ef && lines == 8 && elines == 8 && osplit && esplit &&
-                  !strstr(t, ": e1\n"),
-              "builtin: process_exec splits stdout and stderr files");
+        char pargs[160];
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld:stdout\",\"regex\":\"^.*$\"}", lpid);
+        char *os = lpid > 0 ? bc_call("files_search", pargs, &ie) : NULL;
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld:stderr\",\"regex\":\"^.*$\"}", lpid);
+        char *es = lpid > 0 ? bc_call("files_search", pargs, &ie) : NULL;
+        snprintf(pargs, sizeof pargs,
+                 "{\"path\":\"PID:%lld\",\"offset\":0,\"length\":0}", lpid);
+        char *both = lpid > 0 ? bc_call("file_read", pargs, &ie) : NULL;
+        bool osplit = os && strstr(os, ": 8\n") && !strstr(os, ": e8");
+        bool esplit = es && strstr(es, ": e8") && !strstr(es, ": 8\n");
+        bool merged = both && strstr(both, ": 8\n") && strstr(both, ": e8");
+        check(osplit && esplit && merged,
+              "builtin: process_exec PID paths split and merge streams");
+        free(os);
+        free(es);
+        free(both);
     }
     free(t);
 
     /* a long line is quoted cut at 150 characters, the note follows,
-       and the temp file is named even though only one line exists */
+       and the PID paths are named even though only one line exists */
     t = bc_call("process_exec",
                 "{\"cmdline\":"
                 "\"printf '%0.sx' $(seq 1 200); echo\"}",
                 &ie);
     check(!ie && t && strstr(t, "Output was cut at 150 characters") &&
               strstr(t, "see full output file for full data") &&
-              strstr(t, "Process output available in") &&
-              strstr(t, "(1 lines) and ") &&
-              strstr(t, "(0 lines). Use file_read to get content."),
+              strstr(t, ":stdout (1 lines) and PID:") &&
+              strstr(t, ":stderr (0 lines)"),
           "builtin: process_exec long line is cut with a note");
     free(t);
 
@@ -4003,7 +4004,8 @@ static void test_builtin(void) {
     t = bc_call("process_status", fown, &ie);
     check(!ie && t && strstr(t, "is still running") &&
               strstr(t, "not spawned by this server") &&
-              !strstr(t, "First and last five output lines"),
+              !strstr(t, "Last line:") &&
+              !strstr(t, "Process output available"),
           "builtin: process_status of a foreign running pid");
     free(t);
 
@@ -4026,8 +4028,10 @@ static void test_builtin(void) {
               strstr(t, "Last line: ") &&
               strstr(t, "Duration so far: ") &&
               strstr(t, "Use process_status or process_wait.") &&
-              strstr(t, ": started\n"),
-          "builtin: process_exec wait reports still running");
+              strstr(t, ": started\n") &&
+              strstr(t, ":stdout (currently 1 lines) and PID:") &&
+              strstr(t, ":stderr (currently 0 lines)"),
+              "builtin: process_exec wait reports still running");
     long pid = -1;
     if (t) {
         char *pp = strstr(t, "PID ");
@@ -4083,7 +4087,8 @@ static void test_builtin(void) {
         t = bc_call("process_wait", fargs, &ie);
         check(!ie && t && strstr(t, "is still running") &&
                   strstr(t, "not spawned by this server") &&
-                  !strstr(t, "First and last five output lines"),
+                  !strstr(t, "Last line:") &&
+                  !strstr(t, "Process output available"),
               "builtin: process_wait foreign pid timeout expiry");
         free(t);
         kill(fpid, SIGKILL);

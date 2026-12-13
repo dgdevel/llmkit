@@ -42,7 +42,7 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 | `file_copy` | `sourcepath: string, destpath: string, overwrite: bool = false` | confirmation |
 | `file_move` | `sourcepath: string, destpath: string, overwrite: bool = false` | confirmation |
 | `file_analyze` | `path: string` | the file's structure, one line per element |
-| `process_exec` | `cmdline: string` | exit code or pid + output tail |
+| `process_exec` | `cmdline: string` | exit code or pid + last output line + PID pseudo-paths of the output files |
 | `process_status` | `pid: int` | same report for one spawned pid. Any other pid: running state |
 | `process_wait` | `pid: int, timeout: int` | waits, then the same report |
 | `process_send_signal` | `pid: int, signal: string` | delivery confirmation, or the exit status of a spawned pid |
@@ -200,56 +200,42 @@ The tool waits up to 120 seconds for it to finish. stdout and stderr arrive on t
 HH:MM:SS: the line
 ```
 
-The stream a quoted line belongs to is the file it lives in, not a per-line tag.
+The stream a line belongs to is the file it lives in, not a per-line tag.
 
 The reply for a finished process:
 
 ```
-Exit code: ${code}
+PID ${pid} terminated.
+Exit Code: ${code}
 Duration: ${seconds, three decimals}
 To repeat invocation use ${script path} as cmdline.
-First and last five output lines:
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-[... ${n} lines omitted ...]
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
-HH:MM:SS: ${line}
+Last line: HH:MM:SS: ${line}
+Process output available in PID:${pid}:stdout (${n} lines) and PID:${pid}:stderr (${m} lines): use them as file_read or files_search path.
 ```
 
 The reply for one still running after the wait (no duration line: the process has not ended, so it has none yet, and no repeat line: that names the script only once it ran):
 
 ```
 PID ${pid} is still running.
-First and last five output lines:
-...
+Duration so far: ${seconds, three decimals}
+Last line: HH:MM:SS: ${line}
+Process output available in PID:${pid}:stdout (currently ${n} lines) and PID:${pid}:stderr (currently ${m} lines): use them as file_read or files_search path.
 Use process_status or process_wait.
 ```
 
 The `To repeat invocation use ... as cmdline.` line in the finished reply names the temp script: run it again through `sh '${path}'` (posix) or `powershell -File '${path}'` (windows) for the same invocation.
 
-`First and last five output lines` carries whatever the process printed so far: the first five lines, `[... ${n} lines omitted ...]` (the number of unquoted lines between head and tail), the last five. A process with ten lines or fewer is quoted whole. Head and tail overlap there, so each line prints once and no omitted-lines marker appears. Each line keeps only its timestamp: the stream a line belongs to is the file it lives in. A quoted line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows the quote:
+`Last line` is the newest output line so far, whichever stream wrote it, timestamp included. A line longer than 150 bytes is cut at that width (never mid-utf-8-character) and one note follows:
 
 ```
 Output was cut at 150 characters, see full output file for full data
 ```
 
-The full stamped output goes into two temp files per process (`$TMPDIR`, else `/tmp`, on posix. The user temp dir on windows) for the lifetime of the server: `${tmpdir}/llmkit-proc-XXXXXX.stdout` holds stdout, `${tmpdir}/llmkit-proc-XXXXXX.stderr` holds stderr, sharing one random stem. Once more than ten lines exist, or any quoted line was cut, the reply names them:
-
-```
-Process output available in ${stdout path} (currently ${n} lines) and ${stderr path} (currently ${m} lines). Use file_read to get content.
-```
-
-Each count covers its own file and keeps growing until the process ends and its output drains. Exit codes follow the shell convention: a normal exit reports its status, a signal death reports `128 + signal`, a command the shell cannot find reports 127.
+The reply never quotes the whole output and never names the temp files. The full stamped output goes into two temp files per process (`$TMPDIR`, else `/tmp`, on posix. The user temp dir on windows) for the lifetime of the server: `${tmpdir}/llmkit-proc-XXXXXX.stdout` holds stdout, `${tmpdir}/llmkit-proc-XXXXXX.stderr` holds stderr, sharing one random stem. The reply points at them through the PID pseudo-paths, which `file_read` and `files_search` accept as `path`: `PID:${pid}:stdout` (stdout), `PID:${pid}:stderr` (stderr) and bare `PID:${pid}` (a merged snapshot of both streams, rebuilt on every call). Each count in the reply covers its own stream and keeps growing until the process ends and its output drains. Exit codes follow the shell convention: a normal exit reports its status, a signal death reports `128 + signal`, a command the shell cannot find reports 127.
 
 ### process_status(pid)
 
-The same report for a pid spawned by this server, running or finished, whichever its current state is. Any other pid on the machine is checked against the os instead (posix: `kill(pid, 0)`, windows: `OpenProcess`). It answers without the output parts:
+The same report for a pid spawned by this server, running or finished, whichever its current state is: state, exit code and duration, `Last line`, the PID pseudo-paths of the output files. Any other pid on the machine is checked against the os instead (posix: `kill(pid, 0)`, windows: `OpenProcess`). It answers without the output parts:
 
 ```
 PID ${pid} is still running.
@@ -257,11 +243,11 @@ Use process_wait to wait for it.
 No exit code or output: this pid was not spawned by this server.
 ```
 
-or `PID ${pid} is not running.` with the same last line when it is gone. Exit code and output belong to the parent of the process, so neither exists here. A pid that died but was never reaped still counts as running. A pid that never existed looks the same as a dead one. A `pid` of 0 or less is an error.
+or `PID ${pid} terminated.` with the same last line when it is gone. Exit code and output belong to the parent of the process, so neither exists here. A pid that died but was never reaped still counts as running. A pid that never existed looks the same as a dead one. A `pid` of 0 or less is an error.
 
 ### process_wait(pid, timeout)
 
-Waits for a pid spawned by this server to terminate, or for `timeout` whole seconds to pass, whichever happens first. Then it answers the same report as `process_status`: the exit code and output tail when the process ended, the running state otherwise. Validation clamps `timeout` to 0..600. The value 0 means one immediate check. A pid this server did not spawn gets the state-only report from `process_status` after the same bounded wait.
+Waits for a pid spawned by this server to terminate, or for `timeout` whole seconds to pass, whichever happens first. Then it answers the same report as `process_status`: the exit code, last output line and PID pseudo-paths when the process ended, the running state otherwise. Validation clamps `timeout` to 0..600. The value 0 means one immediate check. A pid this server did not spawn gets the state-only report from `process_status` after the same bounded wait.
 
 ### process_send_signal(pid, signal)
 
