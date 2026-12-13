@@ -1,6 +1,6 @@
 # builtin-mcp
 
-`llmkit builtin-mcp` is an mcp server on stdio. It exposes a set of generic-use tools: web search, web fetch, file download, seven file operations, four process operations, two agent-skill operations, and the current date and time. It takes two optional flags: `--read-only` hides the tools that write the file system (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`) from tools/list and refuses their tools/call; `--brave-key <token>` routes `web_search` through the [Brave Search API](https://api-dashboard.search.brave.com/) instead of the duckduckgo html page. `llmkit agent` passes both flags to the bundled server (`--read-only`, `--brave-key <token>`); the helper subagent inherits them (its seed copies the session's tool servers verbatim). It has no configuration file.
+`llmkit builtin-mcp` is an mcp server on stdio. It exposes a set of generic-use tools: web search, web fetch, file download, seven file operations, four process operations, two agent-skill operations, the current date and time, and an arithmetic expression evaluator. It takes two optional flags: `--read-only` hides the tools that write the file system (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`) from tools/list and refuses their tools/call; `--brave-key <token>` routes `web_search` through the [Brave Search API](https://api-dashboard.search.brave.com/) instead of the duckduckgo html page. `llmkit agent` passes both flags to the bundled server (`--read-only`, `--brave-key <token>`); the helper subagent inherits them (its seed copies the session's tool servers verbatim). It has no configuration file.
 
 Test it with the mcp-repl feature:
 
@@ -49,6 +49,7 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 | `skills_search` | `keywords: string` | matching skills as records |
 | `skills_read` | `name: string` | the skill's SKILL.md text |
 | `now` | none | current date and time, iso 8601 + utc offset + timezone name |
+| `calc` | `expression: string` | the result, one number |
 
 ### web_search(keywords)
 
@@ -292,6 +293,38 @@ No arguments. It answers the machine's current wall-clock date and time: iso 860
 ```
 
 On posix the timezone name comes from the `TZ` variable when it names a zone, else from the `/etc/localtime` symlink; a posix name is always served. On windows with no zoneinfo data the fallbacks are `UTC`-relative names such as `UTC` or the `TZ` abbreviation (`CET`); the offset always reflects the actual clock.
+
+### calc(expression)
+
+Evaluates one arithmetic expression, in doubles throughout. The expression takes numbers (int or float, `1e3` style exponents included), the `+ - * /` operators, parentheses, the unary `+`/`-`, and the functions `pow(x,y)`, `nth_root(x,n)`, `sin`, `asin`, `cos`, `acos`, `tan`, `atan`, `ln` (natural log) and `log` (base 10). Angles are in radians. `^` is accepted as the power operator too, right-associative: `2^3^2` is `2^(3^2)` = `512`. There are no constants (`pi` is not a name: write `acos(-1)`) and no `atan2`.
+
+The reply is the result alone: one number, shortest form that round-trips the double (`14`, `0.30000000000000004`), nothing else:
+
+```
+> calc("2*(3+4)/7")
+2
+> calc("nth_root(27,3)")
+3
+> calc("1/3")
+0.3333333333333333
+```
+
+Every failure is an `isError` reply with one text line naming the reason and the 0-based position of the offending character:
+
+```
+calc: division by zero at 3
+calc: unknown function 'sinc' at 7
+calc: ln: argument must be positive at 6
+calc: asin: argument out of [-1, 1] at 7
+calc: pow: needs 2 arguments at 6
+calc: sin: takes 1 argument at 8
+calc: unexpected character '*' at 2
+calc: expected ')' at 7
+calc: unexpected trailing input at 2
+calc: unexpected end of expression at 0
+```
+
+Division by zero, domain errors (`asin(2)`, `ln(-1)`), even roots of a negative base, and non-finite results (`pow(10,400)`, a number out of range) are errors, never `inf` or `nan`: the tool answers with a number or an error, never a value the model has to interpret. `nth_root(x,n)` needs an odd integer `n` when `x` is negative, so `nth_root(-8,3)` is `-2`. Nesting (parentheses and function calls) is capped at 200 levels, an unbounded chain would otherwise overflow the stack: `calc: expression nested too deeply at ${position}`.
 
 ## Regex flavor
 
