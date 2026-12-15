@@ -558,6 +558,7 @@ int cmd_agent(int argc, char **argv) {
        --plugin-timeout-default: the session's plugins, forwarded by the
        parent (repl_helper_build) so the helper inherits the safeguards */
     bool vision = false;
+    bool skill_inject = false;
     const char *seed_path = NULL;
     char *plugin_cmds = NULL;
     double plugin_timeout = 10.0;
@@ -573,18 +574,21 @@ int cmd_agent(int argc, char **argv) {
             fprintf(stderr, "llmkit agent-as-tool: %s\n", err);
             fprintf(stderr,
                     "usage: llmkit agent-as-tool [--vision] "
+                    "[--skill-inject] "
                     "[--plugin <command>]... <seed.jsonl>\n");
             free(plugin_cmds);
             return EXIT_OUT_OF_CHANNEL;
         }
         for (int i = 2; i < 2 + n; i++) {
             if (!strcmp(argv[i], "--vision")) vision = true;
+            else if (!strcmp(argv[i], "--skill-inject")) skill_inject = true;
             else seed_path = argv[i]; /* last one wins, typo guard */
         }
     }
     if (!seed_path) {
         fprintf(stderr,
                 "usage: llmkit agent-as-tool [--vision] "
+                "[--skill-inject] "
                 "[--plugin <command>]... <seed.jsonl>\n");
         free(plugin_cmds);
         return EXIT_OUT_OF_CHANNEL;
@@ -593,6 +597,7 @@ int cmd_agent(int argc, char **argv) {
     memset(&a, 0, sizeof a);
     a.eng = engine_new(agent_sink_fn, NULL);
     if (vision) engine_set_vision(a.eng, true); /* --vision: load_image */
+    if (skill_inject) a.eng->skill_inject = true;
     /* the helper is a session, not a one-off call: engine_run ends every
        invoke with mcp_kill_all unless this is set, so the seed's servers
        (the builtin one included) would die with the first invoke and

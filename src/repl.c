@@ -111,9 +111,13 @@ static void store_persist(repl_sink_t *s, const cJSON *rec) {
        arrives as partial chunks plus an empty-text final, the text only
        exists whole in that sequence (the runner's stdout stream, refolded
        by tlist_ingest on load). Config and control records are not
-       conversation. */
-    bool keep = k == R_USER || k == R_ERROR || k == R_TOOL_REQUEST ||
-                k == R_TOOL_RESPONSE || k == R_THINKING || k == R_RESPONSE;
+       conversation - the system record is the exception: it carries
+       the session's loaded skills, so a resumed session can rebuild
+       its dedupe list. */
+       bool keep =
+           k == R_USER || k == R_ERROR || k == R_TOOL_REQUEST ||
+           k == R_TOOL_RESPONSE || k == R_THINKING || k == R_RESPONSE ||
+           k == R_SYSTEM;
     if (!keep) return;
     char *p = cJSON_PrintUnformatted((cJSON *)rec);
     if (!p) return;
@@ -557,6 +561,20 @@ static void store_load_line(void *ctx, char *line /*malloc'd*/) {
         cJSON_Delete(rec);
         return;
     }
+    case R_SYSTEM: {
+        char *m = validate_content(
+            cJSON_GetObjectItemCaseSensitive(rec, "content"));
+        if (m) {
+            store_load_fail(sc, m);
+            free(m);
+            cJSON_Delete(rec);
+            return;
+        }
+        engine_apply_config_record(sc->e, rec);
+        engine_skill_loaded_rebuild(sc->e);
+        cJSON_Delete(rec);
+        return;
+    }
     default: /* config and control records: not conversation */
         cJSON_Delete(rec);
         return;
@@ -803,7 +821,7 @@ int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
                       double plugin_timeout, bool plugin_deny,
                       engine_t *e, char *seed_path,
                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
-                      cJSON **srv_out) {
+                      cJSON **srv_out, bool skill_inject) {
     *srv_out = NULL;
     *seed_path = *cfg_path = '\0';
     FILE *seed = repl_mktemp(seed_path, seed_sz);
@@ -883,6 +901,7 @@ int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
     call_shell_quote(&cl, exe_path);
     buf_append_str(&cl, " agent-as-tool ");
     call_shell_quote(&cl, seed_path);
+    if (skill_inject) buf_append_str(&cl, " --skill-inject");
     if (plugin_cmds && *plugin_cmds) {
         /* the joined commands split on the unit separator: each becomes
            its own --plugin flag on the subagent's command line */
@@ -1468,7 +1487,8 @@ static int helper_rebuild(slash_state_t *sl, engine_t *e) {
                                e, (char *)sl->seed_path,
                                strlen(sl->seed_path) + 1,
                                (char *)sl->cfg_path,
-                               strlen(sl->cfg_path) + 1, &helper_srv);
+                               strlen(sl->cfg_path) + 1, &helper_srv,
+                               sl->o->skill_inject);
     if (rc == EXIT_OK) {
         cJSON *tools = e->tools_cfg
                            ? cJSON_Duplicate(e->tools_cfg, 1)
@@ -2342,8 +2362,9 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
         cJSON *opts = repl_build_options(o);
         engine_apply_config_record(e, opts);
         cJSON_Delete(opts);
-    }
-    /* the greeting banner: the interactive shell's first sight, ahead
+        }
+        e->skill_inject = o->skill_inject; /* agent mode only */
+        /* the greeting banner: the interactive shell's first sight, ahead
        of every block the session opens (the agent's headstart listing,
        a store replay). tty only - a piped session's stdout stays the
        clean transcript; an empty banner.txt bundles as "" and shows
@@ -2452,7 +2473,8 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
                                o->plugin_cmds, o->plugin_timeout,
                                o->plugin_deny_default,
                                e, helper_seed, sizeof helper_seed,
-                               helper_cfg, sizeof helper_cfg, &helper_srv);
+                               helper_cfg, sizeof helper_cfg, &helper_srv,
+                               o->skill_inject);
         if (rc) goto done;
         cJSON *tools =
             e->tools_cfg
@@ -3235,6 +3257,7 @@ int cmd_agent_repl(int argc, char **argv) {
                     repl_opts_t o = { .default_prompt =
                                           prompt_system_prompts_agent,
                                       .builtin_mcp = true,
+                                      .skill_inject = true,
                                       .agents_md = true,
                                       .user_md = true,
                                       .headstart = true,

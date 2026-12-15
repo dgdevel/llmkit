@@ -6,6 +6,7 @@
 #include "prompts.gen.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2147,6 +2148,181 @@ static void test_fr_enrich(void) {
     cap_destroy(&cap);
     free(r1);
     free(r2);
+}
+
+/* agent mode skills_read injection (engine.c skill_system_inject): the
+   body lands as a `<skill name>` block of the system record, the model
+   reads "skill loaded", a repeat load of the same name is deduped, the
+   flag off keeps the plain body, the dedupe list rebuilds from a
+   replayed system record */
+static void test_skill_inject(void) {
+    cap_t cap = { 0 };
+
+    /* ---- run 1: inject on, two loads of the same name (dedupe) ---- */
+    {
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+                  "\"arguments\":{\"name\":\"beta\"},\"id\":\"t1\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+                  "\"arguments\":{\"name\":\"beta\"},\"id\":\"t2\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"done\",\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t ftools[] = { { .tool = "skills_read",
+                               .text = "---\nname: beta\n---\nbody text\n",
+                               .rc = 0 } };
+        g_ftools = (ftool_script_t){ ftools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 3);
+        engine_t *e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->skill_inject = true;
+        e->inq = queue_new();
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        cJSON *sys = cJSON_Parse(
+            "{\"type\":\"system\",\"content\":[{\"type\":\"text\","
+            "\"text\":\"base\"}]}");
+        check(sys != NULL, "skill: base system record parses");
+        engine_apply_config_record(e, sys);
+        cJSON_Delete(sys);
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        check(engine_start(e) == 0, "skill: start ok");
+        cap_reset(&cap);
+        int rc = engine_run(e);
+        check(rc == EXIT_OK, "skill: run exits 0");
+        char *t1 = NULL, *t2 = NULL;
+        int nsys = 0;
+        for (size_t i = 0; i < cap.n; i++) {
+            cJSON *r = cJSON_Parse(cap.v[i]);
+            int k = rec_classify(r);
+            if (k == R_TOOL_RESPONSE) {
+                const char *id = rec_str(r, "id");
+                const char *txt = rec_str(r, "text");
+                if (id && !strcmp(id, "t1") && txt) t1 = strdup(txt);
+                if (id && !strcmp(id, "t2") && txt) t2 = strdup(txt);
+            }
+            if (k == R_SYSTEM) nsys++;
+            cJSON_Delete(r);
+        }
+        check_str(t1, "skill loaded", "skill: first load answers skill loaded");
+        check_str(t2, "skill loaded",
+                  "skill: repeat load answers skill loaded");
+        check(nsys == 1, "skill: exactly one system record emitted");
+        check(e->system != NULL, "skill: system record present");
+        {
+            const cJSON *content = cJSON_GetObjectItemCaseSensitive(
+                e->system, "content");
+            check(cJSON_GetArraySize(content) == 2,
+                  "skill: system gained exactly one block");
+            const cJSON *b0 = cJSON_GetArrayItem(content, 0);
+            const cJSON *b1 = cJSON_GetArrayItem(content, 1);
+            check(b0 && !strcmp(rec_str(b0, "text") ? rec_str(b0, "text")
+                                                    : "", "base"),
+                  "skill: first block is the base text");
+            check_str(rec_str(b1, "text"),
+                      "<skill name=\"beta\">\n---\nname: beta\n---\n"
+                      "body text\n\n</skill>",
+                      "skill: the block wraps the body verbatim");
+        }
+        check(e->nskill_loaded == 1, "skill: one loaded name");
+        check(e->nskill_loaded == 1 && e->skill_loaded[0] &&
+                  !strcmp(e->skill_loaded[0], "beta"),
+              "skill: the loaded name is beta");
+        engine_free(e);
+        free(t1);
+        free(t2);
+    }
+    cap_reset(&cap);
+
+    /* ---- run 2: inject off - the plain body, system untouched ---- */
+    {
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+                  "\"arguments\":{\"name\":\"beta\"},\"id\":\"t3\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"done\",\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t ftools[] = { { .tool = "skills_read",
+                               .text = "---\nname: beta\n---\nbody text\n",
+                               .rc = 0 } };
+        g_ftools = (ftool_script_t){ ftools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        engine_t *e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\","
+                     "\"api_base\":\"http://x\"}");
+        cJSON *sys = cJSON_Parse(
+            "{\"type\":\"system\",\"content\":[{\"type\":\"text\","
+            "\"text\":\"base\"}]}");
+        engine_apply_config_record(e, sys);
+        cJSON_Delete(sys);
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+                     "\"text\":\"q\"}]}");
+        check(engine_start(e) == 0, "skill: start ok (no inject)");
+        cap_reset(&cap);
+        int rc = engine_run(e);
+        check(rc == EXIT_OK, "skill: no-inject run exits 0");
+        char *t3 = NULL;
+        int nsys = 0;
+        for (size_t i = 0; i < cap.n; i++) {
+            cJSON *r = cJSON_Parse(cap.v[i]);
+            if (rec_classify(r) == R_TOOL_RESPONSE) {
+                const char *id = rec_str(r, "id");
+                const char *txt = rec_str(r, "text");
+                if (id && !strcmp(id, "t3") && txt) t3 = strdup(txt);
+            }
+            if (rec_classify(r) == R_SYSTEM) nsys++;
+            cJSON_Delete(r);
+        }
+        check_str(t3, "---\nname: beta\n---\nbody text\n",
+                  "skill: inject off keeps the raw body");
+        check(nsys == 0, "skill: inject off emits no system record");
+        {
+            const cJSON *content = cJSON_GetObjectItemCaseSensitive(
+                e->system, "content");
+            check(cJSON_GetArraySize(content) == 1,
+                  "skill: inject off leaves the system untouched");
+        }
+        check(e->nskill_loaded == 0, "skill: inject off loads nothing");
+        engine_free(e);
+        free(t3);
+    }
+    cap_reset(&cap);
+
+    /* ---- run 3: the dedupe list rebuilds from the system record ---- */
+    {
+        engine_t *e = engine_new(cap_fn, &cap);
+        cJSON *sys = cJSON_Parse(
+            "{\"type\":\"system\",\"content\":["
+            "{\"type\":\"text\",\"text\":\"<skill name=\\\"a\\\">x</skill>\"},"
+            "{\"type\":\"text\",\"text\":\"<skill name=\\\"b\\\">\"}]}");
+        check(sys != NULL, "skill: rebuild record parses");
+        engine_apply_config_record(e, sys);
+        cJSON_Delete(sys);
+        engine_skill_loaded_rebuild(e);
+        check(e->nskill_loaded == 2, "skill: rebuild finds two names");
+        bool ha = false, hb = false;
+        for (size_t i = 0; i < e->nskill_loaded; i++) {
+            if (!strcmp(e->skill_loaded[i], "a")) ha = true;
+            if (!strcmp(e->skill_loaded[i], "b")) hb = true;
+        }
+        check(ha && hb, "skill: rebuild membership a and b");
+        engine_free(e);
+    }
+    cap_reset(&cap);
+    cap_destroy(&cap);
 }
 
 static void test_mcp_stdio(void) {
@@ -5940,6 +6116,98 @@ static repl_out_t repl_session_ft(call_cfg_t *c, const char *script,
 
 static void repl_session_free(repl_out_t *r) { free(r->ob); }
 
+/* the fake tool executor variant of repl_session_opt (defined later,
+   shared with test_skill_store_roundtrip below) */
+static repl_out_t repl_session_opt_ft(call_cfg_t *c, const repl_opts_t *o,
+                                      const char *script, size_t sn);
+
+/* store round trip: a persisted system record replays onto the engine,
+   the dedupe list rebuilds (a skills_read of a known name answers
+   "skill loaded" without a second system line), a live load of a new
+   name appends its system line to the store */
+static void test_skill_store_roundtrip(void) {
+    call_cfg_t c;
+    const char *spath = "/tmp/llmkit-test-skill/store.jsonl";
+    char *w = NULL;
+    size_t wn;
+    check(mkdir("/tmp/llmkit-test-skill", 0755) == 0 || errno == EEXIST,
+          "skill store: tmp dir");
+    /* header-less jsonl: user, system (base + skill a), user */
+    write_file(spath,
+               "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+               "\"text\":\"one\"}]}\n"
+               "{\"type\":\"system\",\"content\":[{\"type\":\"text\","
+               "\"text\":\"base\"},{\"type\":\"text\",\"text\":\"<skill "
+               "name=\\\"a\\\">\\nX\\n</skill>\"}]}\n"
+               "{\"type\":\"user\",\"content\":[{\"type\":\"text\","
+               "\"text\":\"two\"}]}\n");
+
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+              "\"arguments\":{\"name\":\"a\"},\"id\":\"t1\"}"},
+          .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+        { .recs = (const char *[]){
+              "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+              "\"arguments\":{\"name\":\"c\"},\"id\":\"t2\"}"},
+          .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"done\",\"partial\":false}"},
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    ftool_t ftools[] = { { .tool = "skills_read", .text = "C", .rc = 0 } };
+    g_ftools = (ftool_script_t){ ftools, 1, 0 };
+    repl_opts_t o = { .store = spath, .skill_inject = true,
+                      .max_tool_rounds = -1 };
+    g_factory_wire = fwire_new(turns, 3);
+    repl_cfg(&c, PROTO_OPENAI);
+    repl_out_t r = repl_session_opt_ft(&c, &o, "q1\nq2\n", strlen("q1\nq2\n"));
+    check(r.rc == EXIT_OK, "skill store: session exits 0");
+
+    w = malloc(1 << 16);
+    slurp_file(spath, w, 1 << 16);
+    wn = strlen(w);
+    check(wn > 0, "skill store: store file readable");
+    /* the store: one system line per skill, one per load (the replayed
+       "a" is not re-persisted, the live "c" is), never a body reply */
+    {
+        int nsys = 0, na = 0, nc = 0, nloaded = 0, ncb = 0, nxb = 0;
+        char *p = w;
+        while (p && *p) {
+            char *eol = strchr(p, '\n');
+            size_t len = eol ? (size_t)(eol - p) : strlen(p);
+            char lbuf[4096];
+            size_t n = len < sizeof lbuf - 1 ? len : sizeof lbuf - 1;
+            memcpy(lbuf, p, n);
+            lbuf[n] = '\0';
+            if (strstr(lbuf, "\"type\":\"system\"")) {
+                nsys++;
+                if (strstr(lbuf, "<skill name=\\\"a\\\">")) na++;
+                if (strstr(lbuf, "<skill name=\\\"c\\\">")) nc++;
+            }
+            if (strstr(lbuf, "\"text\":\"skill loaded\"")) nloaded++;
+            if (strstr(lbuf, "\\nC\\n</skill>")) ncb++;
+            if (strstr(lbuf, "\\nX\\n</skill>")) nxb++;
+            p = eol ? eol + 1 : NULL;
+        }
+        check(nsys == 2, "skill store: one system line per skill, two total");
+        /* the c load's system record replaces the replayed one wholesale,
+           so the a block rides both system lines */
+        check(na == 2, "skill store: the a block rides both system lines");
+        check(nc == 1, "skill store: the live c load appended one line");
+        check(nloaded == 2,
+              "skill store: both loads answered skill loaded in the store");
+        check(ncb == 1, "skill store: the c body lives only inside its block");
+        check(nxb == 2, "skill store: the a block survived the replay");
+        }
+
+    free(w);
+    repl_session_free(&r);
+    call_cfg_free(&c);
+    /* the engine took and freed the factory wire (repl_run_ex end) */
+    g_factory_wire = NULL;
+    }
+
 /* defined later (the agent section): the opts-carrying session runner */
 static repl_out_t repl_session_opt(call_cfg_t *c, const repl_opts_t *o,
                                    const char *script, size_t sn);
@@ -7705,7 +7973,7 @@ static void test_agent(void) {
         check(repl_helper_build(&c, "sys text", base, "/bin", false,
                                 NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
-                                &srv) == EXIT_OK,
+                                &srv, false) == EXIT_OK,
               "helper: build ok");
         check(srv != NULL, "helper: server entry built");
         check_str(rec_str(srv, "type"), "stdio",
@@ -7753,7 +8021,7 @@ static void test_agent(void) {
             check(repl_helper_build(&c, "sys text", base, "/bin", true,
                                     NULL, 10.0, true, e,
                                     seedp2, sizeof seedp2, cfgp2,
-                                    sizeof cfgp2, &srv2) == EXIT_OK,
+                                    sizeof cfgp2, &srv2, false) == EXIT_OK,
                   "helper: build ok (verbose case)");
             if (srv2) cJSON_Delete(srv2);
             engine_free(e);
@@ -7786,7 +8054,7 @@ static void test_agent(void) {
             check(repl_helper_build(&c, "sys text", base, "/bin", false,
                                     "node p1.js\x1fpython3 p2.py", 5.0,
                                     false, e, seedp3, sizeof seedp3, cfgp3,
-                                    sizeof cfgp3, &srv3) == EXIT_OK,
+                                    sizeof cfgp3, &srv3, false) == EXIT_OK,
                   "helper: build ok (plugin case)");
             if (srv3) cJSON_Delete(srv3);
             engine_free(e);
@@ -7831,7 +8099,7 @@ static void test_agent(void) {
         check(repl_helper_build(&c, "s", with_helper, "/bin", false,
                                 NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
-                                &srv) == EXIT_OK,
+                                &srv, false) == EXIT_OK,
               "helper: build ok (cut case)");
         if (srv) cJSON_Delete(srv);
         engine_free(e);
@@ -11281,6 +11549,9 @@ int main(void) {
     test_mcp_stdio();
     fprintf(stderr, "selfcheck: file_read enrichment\n");
     test_fr_enrich();
+    fprintf(stderr, "selfcheck: skill inject\n");
+    test_skill_inject();
+    test_skill_store_roundtrip();
     fprintf(stderr, "selfcheck: mcp proxy\n");
     test_mcp_proxy();
     fprintf(stderr, "selfcheck: stream parity\n");

@@ -181,6 +181,8 @@ void engine_free(engine_t *e) {
     free(e->fr_seen);
     for (size_t i = 0; i < e->nfr_analyzed; i++) free(e->fr_analyzed[i]);
     free(e->fr_analyzed);
+    for (size_t i = 0; i < e->nskill_loaded; i++) free(e->skill_loaded[i]);
+    free(e->skill_loaded);
     cJSON_Delete(e->vision_pending_user);
     plugins_free(e->plugins);
     if (e->inq && !e->inq_shared)
@@ -662,14 +664,16 @@ static int vision_load_image(engine_t *e, cJSON *args, buf_t *text_out,
    first read; smaller ones are quoted whole anyway */
 #define FR_ENRICH_MIN_LINES 100
 
-static bool fr_in(char **set, size_t n, const char *s) {
+/* tiny strdup-set used by the fr_seen/fr_analyzed path and the skill
+   dedupe list: plain strcmp membership + grow-on-push */
+static bool strset_in(char **set, size_t n, const char *s) {
     for (size_t i = 0; i < n; i++)
         if (!strcmp(set[i], s)) return true;
     return false;
 }
 
-static void fr_add(char ***set, size_t *n, size_t *cap, const char *s) {
-    if (fr_in(*set, *n, s)) return;
+static void strset_add(char ***set, size_t *n, size_t *cap, const char *s) {
+    if (strset_in(*set, *n, s)) return;
     if (*n == *cap) {
         size_t nc = *cap ? *cap * 2 : 8;
         char **v = realloc(*set, nc * sizeof(char *));
@@ -681,6 +685,40 @@ static void fr_add(char ***set, size_t *n, size_t *cap, const char *s) {
     char *d = strdup(s);
     if (!d) return;
     (*set)[(*n)++] = d;
+}
+
+/* rebuild the skill dedupe list from the system record's <skill name="...">
+   blocks (a replayed store carries the blocks but not the list) */
+void engine_skill_loaded_rebuild(engine_t *e) {
+    for (size_t i = 0; i < e->nskill_loaded; i++) free(e->skill_loaded[i]);
+    e->nskill_loaded = 0;
+    const cJSON *content =
+        e->system
+            ? cJSON_GetObjectItemCaseSensitive(e->system, "content") : NULL;
+    if (!cJSON_IsArray(content)) return;
+    for (const cJSON *blk = content->child; blk; blk = blk->next) {
+        if (strcmp(rec_str(blk, "type") ? rec_str(blk, "type") : "",
+                   "text") != 0)
+            continue;
+        const char *text = rec_str(blk, "text");
+        if (!text) continue;
+        const char *p = text;
+        for (;;) {
+            p = strstr(p, "<skill name=\"");
+            if (!p) break;
+            p += strlen("<skill name=\"");
+            const char *q = strchr(p, '"');
+            if (!q || q == p) break;
+            char name[256];
+            size_t n = (size_t)(q - p);
+            if (n >= sizeof name) n = sizeof name - 1;
+            memcpy(name, p, n);
+            name[n] = 0;
+            strset_add(&e->skill_loaded, &e->nskill_loaded,
+                       &e->capskill_loaded, name);
+            p = q + 1;
+        }
+    }
 }
 
 /* the first file_read of a path the model never analyzed, on a file
@@ -699,12 +737,12 @@ static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
         rec_str(r->args, "path");
     if (!path || !*path) return;
     if (analyze) {
-        fr_add(&e->fr_analyzed, &e->nfr_analyzed, &e->cfr_analyzed, path);
+        strset_add(&e->fr_analyzed, &e->nfr_analyzed, &e->cfr_analyzed, path);
         return;
     }
-    if (fr_in(e->fr_seen, e->nfr_seen, path)) return;
-    fr_add(&e->fr_seen, &e->nfr_seen, &e->cfr_seen, path);
-    if (fr_in(e->fr_analyzed, e->nfr_analyzed, path)) return;
+    if (strset_in(e->fr_seen, e->nfr_seen, path)) return;
+    strset_add(&e->fr_seen, &e->nfr_seen, &e->cfr_seen, path);
+    if (strset_in(e->fr_analyzed, e->nfr_analyzed, path)) return;
     if (!text || !text->data) return;
     /* line count of the whole file (a cheap scan: newline bytes) */
     FILE *f = fopen(path, "rb");
@@ -745,7 +783,53 @@ static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
     buf_append(&nb, text->data, text->len);
     buf_free(text);
     *text = nb;
-}
+    }
+
+    /* agent mode: a skills_read result is appended to the system record as
+    a `<skill name="...">` block (mirrors repl.c's system_append_block),
+    so it rides every later turn like AGENTS.md. returns false on
+    validation failure - the caller then falls back to the plain
+    response */
+    static bool skill_system_inject(engine_t *e, const char *name,
+                                const char *body) {
+    buf_t b;
+    buf_init(&b);
+    buf_append_str(&b, "<skill name=\"");
+    buf_append_str(&b, name);
+    buf_append_str(&b, "\">\n");
+    buf_append_str(&b, body);
+    buf_append_byte(&b, '\n');
+    buf_append_str(&b, "</skill>");
+    if (!b.data) { buf_free(&b); return false; }
+
+    cJSON *sys = cJSON_CreateObject();
+    cJSON_AddStringToObject(sys, "type", "system");
+    cJSON *content = cJSON_AddArrayToObject(sys, "content");
+    const cJSON *cur =
+        e->system
+            ? cJSON_GetObjectItemCaseSensitive(e->system, "content") : NULL;
+    if (cJSON_IsArray(cur))
+        for (const cJSON *blk = cur->child; blk; blk = blk->next)
+            cJSON_AddItemToArray(content, cJSON_Duplicate((cJSON *)blk, 1));
+    cJSON *nblk = cJSON_CreateObject();
+    cJSON_AddStringToObject(nblk, "type", "text");
+    cJSON_AddStringToObject(nblk, "text", b.data);
+    cJSON_AddItemToArray(content, nblk);
+    buf_free(&b);
+
+    char *m = validate_content(content);
+    if (m) {
+        free(m);
+        cJSON_Delete(sys);
+        return false;
+    }
+    engine_apply_config_record(e, sys); /* replaces e->system, cfg_epoch++ */
+    /* the sink (and thus the store) must see the new system record:
+       engine_apply_config_record emits nothing on its own */
+    engine_emit_record(e, cJSON_Duplicate(sys, 1));
+    cJSON_Delete(sys);
+    return true;
+    }
 
 static void run_tool(engine_t *e, trec_t *r) {
     buf_t text;
@@ -853,8 +937,29 @@ static void run_tool(engine_t *e, trec_t *r) {
                 goto tool_result_done;
             }
             free(why.data);
-        }
-        cJSON *rec =
+            }
+            /* agent mode: skills_read success - the body goes into the
+            system record as a skill block, the model just reads
+            "skill loaded" (dedupe by name: no second block) */
+            if (e->skill_inject && !is_err && r->tool &&
+            !strcmp(r->tool, "skills_read") && result_text[0]) {
+            const char *name = rec_str(r->args, "name");
+            if (!name || !*name) name = "skill";
+            bool fresh = !strset_in(e->skill_loaded, e->nskill_loaded, name);
+            if (!fresh || skill_system_inject(e, name, result_text)) {
+                if (fresh)
+                    strset_add(&e->skill_loaded, &e->nskill_loaded,
+                               &e->capskill_loaded, name);
+                cJSON *rec =
+                    rec_tool_response(r->id, "skill loaded", false);
+                if (e->usage.have)
+                    rec_attach_usage(rec, e->usage.in, e->usage.out);
+                engine_emit_record(e, rec);
+                goto tool_result_done;
+            }
+            /* validation failed: fall through to the plain body */
+            }
+            cJSON *rec =
             rec_tool_response(r->id, result_text, is_err);
         /* helper-reported usage rides the ok-branch record (design) */
         if (e->usage.have) rec_attach_usage(rec, e->usage.in, e->usage.out);

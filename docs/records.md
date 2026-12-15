@@ -12,7 +12,7 @@ Where each type is legal:
 | `llm` | yes | yes (required) | no (fatal) | never |
 | `tools` | yes | yes | yes (exactly one, required) | never |
 | `options` | yes | yes | no (fatal) | never |
-| `system`, `user` | yes | yes | no (fatal) | never |
+| `system`, `user` | yes | yes | no (fatal) | yes (`system` only when the engine replaces it: agent mode's skill loading) |
 | `thinking`, `response`, `tool_request`, `tool_response` | yes (replay/continuation) | yes (prefix history) | no (fatal) | yes |
 | `flush` | yes | no (fatal) | no (fatal) | never |
 | `start`, `error` | yes (inert) | `error` yes (inert), `start` no (fatal) | no (fatal) | yes |
@@ -148,6 +148,8 @@ complete (every field, with its default spelled out):
 ## system
 
 The system prompt. The last `system` record wins. A new one replaces the previous instructions.
+
+In `llmkit agent` the engine emits a new `system` record every time a skill loads (`skills_read`): the record is the previous content plus one `<skill name="NAME">...</skill>` text block, so a consumer that replays the stream sees the full current prompt at every point. The conversation store (`--store`) persists these records; a resumed session rebuilds its loaded-skill set from them.
 
 minimal:
 

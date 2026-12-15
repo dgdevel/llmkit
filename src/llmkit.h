@@ -639,6 +639,12 @@ struct engine {
                            session */
     size_t nfr_analyzed, cfr_analyzed;
 
+    /* agent mode: skills_read loads the skill into the system record
+       instead of returning the body (runner/call keep it off) */
+    bool skill_inject;
+    char **skill_loaded; /* names already injected (dedupe) */
+    size_t nskill_loaded, capskill_loaded;
+
     /* seams for tests */
     tool_exec_fn tool_exec;
     wire_t *(*wire_factory)(struct engine *e);
@@ -660,6 +666,9 @@ void engine_apply_config_record(engine_t *e, cJSON *tree); /* llm/options/system
 /* the engine-owned load_image tool (the --vision flag): on = one listing
    entry (srv NULL) + the run_tool intercept; survives listing rebuilds */
 void engine_set_vision(engine_t *e, bool on);
+/* rebuild the skill dedupe list from the system record's <skill name="...">
+   blocks (a replayed store carries the blocks but not the list) */
+void engine_skill_loaded_rebuild(engine_t *e);
 /* the plugins' conversationResume gate (plugins.c): asks every plugin
    on one user record entering the conversation. 0 = go on, 1 = stop
    (msg holds the user-facing reason). source: "start"|"new"|"steer".
@@ -1169,7 +1178,12 @@ typedef struct repl_opts {
     long max_tool_rounds;     /* --max-tool-rounds: cap on the llm rounds
                                   per turn; -1 = the engine's default
                                   (unlimited) */
-} repl_opts_t;
+                                  bool skill_inject;        /* agent mode: a skills_read result is
+                                  loaded into the system record as a
+                                  <skill> block, the tool answers "skill
+                                  loaded"; the plain repl keeps the body
+                                  in the tool response */
+                                  } repl_opts_t;
 
 cJSON *repl_build_options(const repl_opts_t *o); /* stream_interval 0
     (requirements sec.12); --max-tool-rounds lands here as an options
@@ -1248,7 +1262,7 @@ int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
                       double plugin_timeout, bool plugin_deny,
                       engine_t *e, char *seed_path,
                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
-                      cJSON **srv_out);
+                      cJSON **srv_out, bool skill_inject);
 /* wipe the helper's temp files (safe when never built) */
 void repl_helper_cleanup(const char *seed_path, const char *cfg_path);
 /* build the deepwiki server's proxy config (a jsonl mcp-proxy file in a
