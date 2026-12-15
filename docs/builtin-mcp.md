@@ -259,18 +259,20 @@ Windows has no cross-process signals. `kill` force-terminates via `TerminateProc
 
 ### skills_search(keywords)
 
-Scans the agent skills, `<cwd>/.agents/skills` first, then `$HOME/.agents/skills` (`USERPROFILE` on windows). It matches every `<skill>/SKILL.md` whose text contains any of the space-separated keywords, case-insensitively. A skill's score is the total number of keyword occurrences in its file. Results are sorted by score, highest first. Ties keep scan order (local root before the global one, each alphabetical). Every match is one record taken from the frontmatter, separated by a blank line:
+Scans the agent skills. Roots: `<cwd>/.agents/skills`, then each parent directory's `.agents/skills` up to and including the nearest ancestor holding a `.git` entry (outside a git repository only the cwd root is scanned), then `$HOME/.agents/skills` (`USERPROFILE` on windows). On a name clash the first root wins, so the nearest directory shadows the rest. Inside a root a skill is either a directory holding a `SKILL.md` (optionally nested in grouping directories up to six levels deep; hidden names and `node_modules` are skipped), or a flat `<name>.md` file (the opencode layout). Symlinked skill directories are followed. A skill's id is its directory name, or the flat file name minus `.md`.
+
+It matches every skill file whose text contains any of the space-separated keywords, case-insensitively. A skill's score is the total number of keyword occurrences in its file. Results are sorted by score, highest first. Ties keep scan order (near roots before far ones, each alphabetical). Every match is one record taken from the frontmatter, separated by a blank line:
 
 ```
 name: Name of the skill
 description: Description of the skill
 ```
 
-A missing frontmatter name falls back to the skill's directory name. No match answers `no matching skills`. When neither root exists, the tool is an error.
+A missing frontmatter name falls back to the skill's id. No match answers `no matching skills`. When no root exists, the tool is an error.
 
 ### skills_read(name)
 
-Searches the same roots in the same order. It answers the full text of the first `<skill>/SKILL.md` whose directory name or frontmatter name equals `name`. The local root shadows the global one. An unknown name is an error.
+Searches the same roots in the same order. It answers the full text of the first skill file whose id or frontmatter name equals `name`. The nearest root shadows the others. An unknown name is an error.
 
 ### now()
 

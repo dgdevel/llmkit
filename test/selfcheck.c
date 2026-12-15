@@ -4186,6 +4186,84 @@ static void test_builtin(void) {
               "builtin: skills_read unknown name is an error");
         free(t);
 
+        /* parent walk: the scratch cwd gets a .git and a root skill, the
+           session moves into a subdirectory and still sees the root skill;
+           a same-named skill in the subdir shadows the root one */
+        system("mkdir -p /tmp/llmkit-test-skills/repo/.agents/skills/root-skill "
+               "/tmp/llmkit-test-skills/repo/.agents/skills/only-root "
+               "/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/deep-skill "
+               "/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/root-skill "
+               "/tmp/llmkit-test-skills/repo/.git");
+        write_file("/tmp/llmkit-test-skills/repo/.agents/skills/root-skill/SKILL.md",
+                   "---\nname: root-skill\ndescription: repo root one\n---\n"
+                   "gibbon gibbon gibbon body\n");
+        write_file("/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/deep-skill/SKILL.md",
+                   "---\nname: deep-skill\ndescription: nested one\n---\n"
+                   "gibbon gibbon body\n");
+        write_file("/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/root-skill/SKILL.md",
+                   "shadowed root body\n");
+        write_file("/tmp/llmkit-test-skills/repo/.agents/skills/only-root/SKILL.md",
+                   "---\nname: only-root\ndescription: repo root one\n---\n"
+                   "gibbon body\n");
+        chdir("/tmp/llmkit-test-skills/repo/sub/deep");
+
+        t = bc_call("skills_search", "{\"keywords\":\"gibbon\"}", &ie);
+        check(!ie && t && strstr(t, "name: deep-skill") &&
+                  strstr(t, "name: only-root") &&
+                  strstr(t, "description: repo root one"),
+              "builtin: skills_search walks parent directories to the git root");
+        free(t);
+
+        t = bc_call("skills_read", "{\"name\":\"root-skill\"}", &ie);
+        check(!ie && t && !strcmp(t, "shadowed root body\n"),
+              "builtin: skills_read nearest directory wins over the repo root");
+        free(t);
+
+        /* opencode-style layouts: flat <name>.md and grouping directories */
+        write_file("/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/flat-skill.md",
+                   "---\nname: flat-skill\ndescription: flat file one\n---\n"
+                   "marmoset body\n");
+        system("mkdir -p /tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/teams/release");
+        write_file("/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/teams/release/SKILL.md",
+                   "---\nname: release\ndescription: grouped one\n---\n"
+                   "marmoset marmoset body\n");
+        t = bc_call("skills_search", "{\"keywords\":\"marmoset\"}", &ie);
+        check(!ie && t && strstr(t, "name: flat-skill") &&
+                  strstr(t, "name: release") &&
+                  strstr(t, "name: release") < strstr(t, "name: flat-skill"),
+              "builtin: skills_search finds flat .md skills and grouping dirs");
+        free(t);
+
+        t = bc_call("skills_read", "{\"name\":\"flat-skill\"}", &ie);
+        check(!ie && t && strstr(t, "marmoset body"),
+              "builtin: skills_read loads a flat .md skill by id");
+        free(t);
+
+        t = bc_call("skills_read", "{\"name\":\"release\"}", &ie);
+        check(!ie && t && strstr(t, "marmoset marmoset body"),
+              "builtin: skills_read loads a grouping-dir skill by id");
+        free(t);
+
+        /* symlinked skill directory resolves to its target */
+        system("mkdir -p /tmp/llmkit-test-skills/targets/linked");
+        write_file("/tmp/llmkit-test-skills/targets/linked/SKILL.md",
+                   "---\nname: linked\ndescription: symlinked one\n---\n"
+                   "capuchin body\n");
+        system("ln -sfn /tmp/llmkit-test-skills/targets/linked "
+               "/tmp/llmkit-test-skills/repo/sub/deep/.agents/skills/linked");
+        t = bc_call("skills_read", "{\"name\":\"linked\"}", &ie);
+        check(!ie && t && strstr(t, "capuchin body"),
+              "builtin: skills_read follows a symlinked skill directory");
+        free(t);
+
+        /* outside a git repository the walk stops at the cwd root */
+        chdir("/tmp/llmkit-test-skills/cwd");
+        t = bc_call("skills_search", "{\"keywords\":\"gibbon\"}", &ie);
+        check(!ie && t && !strcmp(t, "no matching skills"),
+              "builtin: no parent walk outside a git repository");
+        free(t);
+        chdir("/tmp/llmkit-test-skills/repo/sub/deep");
+
         if (oldhome)
             setenv("HOME", oldhome, 1);
         else

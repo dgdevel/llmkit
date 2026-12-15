@@ -13,39 +13,95 @@
 /* ================= agent skills ================= */
 
 /* a skill is a directory holding a SKILL.md (yaml frontmatter with at
-   least name and description, then the body). two roots are scanned in
-   order: .agents/skills under the current working directory, then under
-   the home directory - the local one shadows the global one. */
+   least name and description, then the body) or a flat <name>.md file.
+   roots are scanned in order, first occurrence of an id wins:
+   .agents/skills under the current directory, then under each parent
+   up to and including the nearest ancestor holding a .git entry (no
+   walk at all outside a git repository), and finally under the home
+   directory. inside a root, skills are flat *.md files or SKILL.md
+   files nested in grouping directories (up to 6 levels, hidden names
+   and node_modules skipped); symlinked directories are followed for
+   the top-level check and treated as leaves during the recursion. */
 
-/* the existing skill roots, search order (0..2 of them) */
-size_t bm_skill_roots(char roots[][BM_PATH_MAX]) {
-    size_t n = 0;
+/* the walked skill roots, search order (caller frees with free());
+   returns the count, *out malloc'd (NULL when 0) */
+static size_t bm_skill_roots(char (**roots)[BM_PATH_MAX]) {
     char cwd[BM_PATH_MAX];
 #ifdef _WIN32
-    if (_getcwd(cwd, sizeof cwd))
+    if (!_getcwd(cwd, sizeof cwd)) {
 #else
-    if (getcwd(cwd, sizeof cwd))
+    if (!getcwd(cwd, sizeof cwd)) {
 #endif
-        if (snprintf(roots[n], BM_PATH_MAX, "%s/.agents/skills", cwd) <
-            (int)BM_PATH_MAX)
-            n++;
+        *roots = NULL;
+        return 0;
+    }
+    char (*rs)[BM_PATH_MAX] = NULL;
+    size_t n = 0, cap = 0;
+    /* append a root unless the exact string was seen before */
+#define BM_PUSH_ROOT(buf)                                        \
+    do {                                                         \
+        int dup = 0;                                             \
+        for (size_t q = 0; q < n && !dup; q++)                   \
+            if (!strcmp(rs[q], (buf))) dup = 1;                  \
+        if (!dup) {                                              \
+            if (n == cap) {                                      \
+                cap = cap ? cap * 2 : 8;                         \
+                char (*grown)[BM_PATH_MAX] =                     \
+                    realloc(rs, cap * sizeof *rs);               \
+                if (!grown) break;                               \
+                rs = grown;                                      \
+            }                                                    \
+            memcpy(rs[n], (buf), BM_PATH_MAX);                   \
+            n++;                                                 \
+        }                                                        \
+    } while (0)
+    char r[BM_PATH_MAX];
+    if (snprintf(r, sizeof r, "%s/.agents/skills", cwd) < (int)sizeof r)
+        BM_PUSH_ROOT(r);
+    /* parents up to and including the nearest ancestor with a .git
+       entry; when cwd is not inside a git repository, do not walk */
+    char dir[BM_PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", cwd);
+    char git[BM_PATH_MAX];
+    for (;;) {
+        if (snprintf(git, sizeof git, "%s/.git", dir) >= (int)sizeof git)
+            break;
+        struct stat st;
+        int has_git = !BM_LSTAT(git, &st);
+        if (snprintf(r, sizeof r, "%s/.agents/skills", dir) <
+            (int)sizeof r)
+            BM_PUSH_ROOT(r);
+        if (has_git) break;
+        char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+        char *bslash = strrchr(dir, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+        if (!slash || slash == dir) break; /* walked past the top */
+        if (slash == dir + (strlen(dir) - 1)) break;
+        *slash = '\0';
+        if (!dir[0]) break;
+    }
 #ifndef _WIN32
     const char *home = getenv("HOME");
 #else
     const char *home = getenv("USERPROFILE");
 #endif
     if (home && *home &&
-        snprintf(roots[n], BM_PATH_MAX, "%s/.agents/skills", home) <
-            (int)BM_PATH_MAX)
-        n++;
+        snprintf(r, sizeof r, "%s/.agents/skills", home) < (int)sizeof r)
+        BM_PUSH_ROOT(r);
+#undef BM_PUSH_ROOT
+    /* keep only existing directories */
     size_t w = 0;
     for (size_t i = 0; i < n; i++) {
         struct stat st;
-        if (!stat(roots[i], &st) && S_ISDIR(st.st_mode)) {
-            if (w != i) memmove(roots[w], roots[i], BM_PATH_MAX);
+        if (!stat(rs[i], &st) && S_ISDIR(st.st_mode)) {
+            if (w != i) memcpy(rs[w], rs[i], BM_PATH_MAX);
             w++;
         }
     }
+    *roots = n ? rs : NULL;
+    if (!n && rs) free(rs);
     return w;
 }
 
@@ -89,17 +145,6 @@ char **bm_dir_names(const char *path, size_t *nout) {
     qsort(names, n, sizeof *names, bm_cmp_names);
     *nout = n;
     return names;
-}
-
-/* <root>/<entry>/SKILL.md when entry is a directory */
-bool bm_skill_file(const char *root, const char *entry, char *out,
-                       size_t sz) {
-    char dir[BM_PATH_MAX];
-    if (snprintf(dir, sizeof dir, "%s/%s", root, entry) >= (int)sizeof dir)
-        return false;
-    struct stat st;
-    if (BM_LSTAT(dir, &st) || !S_ISDIR(st.st_mode)) return false;
-    return snprintf(out, sz, "%s/SKILL.md", dir) < (int)sz;
 }
 
 /* the line starting at *i in s (len bytes): *ls and *ll point at it (cr
@@ -155,6 +200,120 @@ char *bm_fm_value(const char *text, size_t len, const char *key) {
             return buf_steal(&b, NULL);
         }
     }
+}
+
+/* append one discovered skill to the list (id is a lookup key: the
+   grouping dir name, or the flat file name minus .md); ids longer than
+   127 bytes and duplicates are dropped (first occurrence wins) */
+static void bm_skill_push(bm_skill_t **list, size_t *n, size_t *cap,
+                          const char *id, const char *path) {
+    if (strlen(id) >= 128) return;
+    for (size_t i = 0; i < *n; i++)
+        if (!strcmp((*list)[i].id, id)) return;
+    if (*n == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 16;
+        bm_skill_t *grown = realloc(*list, ncap * sizeof *grown);
+        if (!grown) return;
+        *list = grown;
+        *cap = ncap;
+    }
+    bm_skill_t *sk = &(*list)[*n];
+    snprintf(sk->id, sizeof sk->id, "%s", id);
+    if (snprintf(sk->path, sizeof sk->path, "%s", path) >=
+        (int)sizeof sk->path)
+        return;
+    (*n)++;
+}
+
+/* grouping-dir recursion: find SKILL.md in dir itself (already checked
+   by the caller) or in its subdirectories, depth levels below the
+   root; a dir directly holding SKILL.md is recorded and not descended
+   into; lstat classifies entries so symlinked dirs stay leaves */
+static void bm_skill_scan_group(const char *dir, int depth,
+                                bm_skill_t **list, size_t *n,
+                                size_t *cap) {
+    if (depth > 6) return;
+    size_t nn = 0;
+    char **names = bm_dir_names(dir, &nn);
+    for (size_t e = 0; names && e < nn; e++) {
+        if (names[e][0] == '.' || !strcmp(names[e], "node_modules")) continue;
+        char sub[BM_PATH_MAX];
+        if (snprintf(sub, sizeof sub, "%s/%s", dir, names[e]) >=
+            (int)sizeof sub)
+            continue;
+        struct stat st;
+        if (BM_LSTAT(sub, &st) || !S_ISDIR(st.st_mode)) continue;
+        char sk[BM_PATH_MAX];
+        if (snprintf(sk, sizeof sk, "%s/SKILL.md", sub) >= (int)sizeof sk)
+            continue;
+        if (!stat(sk, &st) && S_ISREG(st.st_mode)) {
+            bm_skill_push(list, n, cap, names[e], sk);
+            continue; /* skill dir: do not descend */
+        }
+        bm_skill_scan_group(sub, depth + 1, list, n, cap);
+    }
+    bm_dir_names_free(names, nn);
+}
+
+/* one root: flat <name>.md files plus SKILL.md in grouping dirs */
+static void bm_skill_scan_root(const char *root, bm_skill_t **list,
+                               size_t *n, size_t *cap) {
+    size_t nn = 0;
+    char **names = bm_dir_names(root, &nn);
+    for (size_t e = 0; names && e < nn; e++) {
+        char p[BM_PATH_MAX];
+        if (snprintf(p, sizeof p, "%s/%s", root, names[e]) >=
+            (int)sizeof p)
+            continue;
+        struct stat st;
+        size_t nl = strlen(names[e]);
+        /* flat skill file: regular <name>.md (case-sensitive suffix) */
+        if (nl > 3 && !strcmp(names[e] + nl - 3, ".md") &&
+            !stat(p, &st) && S_ISREG(st.st_mode)) {
+            char id[128];
+            if (nl - 3 >= sizeof id) continue;
+            memcpy(id, names[e], nl - 3);
+            id[nl - 3] = '\0';
+            bm_skill_push(list, n, cap, id, p);
+            continue;
+        }
+        /* directory (stat follows symlinks): <dir>/SKILL.md, or a
+           grouping dir recursed into */
+        if (stat(p, &st) || !S_ISDIR(st.st_mode)) continue;
+        char sk[BM_PATH_MAX];
+        if (snprintf(sk, sizeof sk, "%s/SKILL.md", p) >= (int)sizeof sk)
+            continue;
+        if (!stat(sk, &st) && S_ISREG(st.st_mode)) {
+            bm_skill_push(list, n, cap, names[e], sk);
+            continue;
+        }
+        bm_skill_scan_group(p, 1, list, n, cap);
+    }
+    bm_dir_names_free(names, nn);
+}
+
+/* the discovered skills, in scan order (first occurrence of an id
+   wins); returns the count, *out malloc'd (NULL when 0); free with
+   bm_skill_list_free */
+size_t bm_skill_list(bm_skill_t **out) {
+    *out = NULL;
+    char (*roots)[BM_PATH_MAX] = NULL;
+    size_t nroots = bm_skill_roots(&roots);
+    bm_skill_t *list = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t r = 0; r < nroots; r++)
+        bm_skill_scan_root(roots[r], &list, &n, &cap);
+    free(roots);
+    if (!n) {
+        free(list);
+        return 0;
+    }
+    *out = list;
+    return n;
+}
+
+void bm_skill_list_free(bm_skill_t *l) {
+    free(l);
 }
 
 /* case-insensitive non-overlapping occurrence count of needle in a
@@ -221,63 +380,56 @@ void tool_skills_search(const cJSON *args, buf_t *out, bool *is_error) {
         *is_error = true;
         return;
     }
-    char roots[2][BM_PATH_MAX];
-    size_t nroots = bm_skill_roots(roots);
-    if (!nroots) {
+    bm_skill_t *skills = NULL;
+    size_t nskills = bm_skill_list(&skills);
+    if (!nskills) {
         free(kcopy);
         buf_clear(out);
         buf_append_str(out, "no skills directory found (looked in "
-                            "./.agents/skills and ~/.agents/skills)");
+                            ".agents/skills from the current directory up "
+                            "to the repository root, and ~/.agents/skills)");
         *is_error = true;
         return;
     }
     skill_hit_t *hits = NULL;
     size_t nh = 0, caph = 0, seq = 0;
-    for (size_t r = 0; r < nroots; r++) {
-        size_t nn = 0;
-        char **names = bm_dir_names(roots[r], &nn);
-        for (size_t e = 0; names && e < nn; e++) {
-            char sk[BM_PATH_MAX];
-            if (bm_skill_file(roots[r], names[e], sk, sizeof sk)) {
-                buf_t b;
-                buf_init(&b);
-                if (bm_read_whole(sk, &b, BM_SEARCH_CAP) == 0 &&
-                    !memchr(b.data ? b.data : "", 0, b.len)) {
-                    unsigned long long total = 0;
-                    for (size_t k = 0; k < nkws; k++)
-                        total += ci_count(b.data ? b.data : "", b.len, kws[k]);
-                    if (total) {
-                        char *nm = bm_fm_value(b.data, b.len, "name");
-                        char *ds = bm_fm_value(b.data, b.len, "description");
-                        if (!nm) nm = strdup(names[e]);
-                        if (!ds) ds = strdup("");
-                        if (nh == caph) {
-                            size_t ncaph = caph ? caph * 2 : 16;
-                            skill_hit_t *grown =
-                                realloc(hits, ncaph * sizeof *hits);
-                            if (grown) {
-                                hits = grown;
-                                caph = ncaph;
-                            }
-                        }
-                        if (nh < caph) {
-                            hits[nh].name = nm;
-                            hits[nh].desc = ds;
-                            hits[nh].count = total;
-                            hits[nh].seq = seq++;
-                            nh++;
-                        } else {
-                            free(nm);
-                            free(ds);
-                        }
+    for (size_t s = 0; s < nskills; s++) {
+        buf_t b;
+        buf_init(&b);
+        if (bm_read_whole(skills[s].path, &b, BM_SEARCH_CAP) == 0 &&
+            !memchr(b.data ? b.data : "", 0, b.len)) {
+            unsigned long long total = 0;
+            for (size_t k = 0; k < nkws; k++)
+                total += ci_count(b.data ? b.data : "", b.len, kws[k]);
+            if (total) {
+                char *nm = bm_fm_value(b.data, b.len, "name");
+                char *ds = bm_fm_value(b.data, b.len, "description");
+                if (!nm) nm = strdup(skills[s].id);
+                if (!ds) ds = strdup("");
+                if (nh == caph) {
+                    size_t ncaph = caph ? caph * 2 : 16;
+                    skill_hit_t *grown = realloc(hits, ncaph * sizeof *hits);
+                    if (grown) {
+                        hits = grown;
+                        caph = ncaph;
                     }
                 }
-                buf_free(&b);
+                if (nh < caph) {
+                    hits[nh].name = nm;
+                    hits[nh].desc = ds;
+                    hits[nh].count = total;
+                    hits[nh].seq = seq++;
+                    nh++;
+                } else {
+                    free(nm);
+                    free(ds);
+                }
             }
         }
-        bm_dir_names_free(names, nn);
+        buf_free(&b);
     }
     free(kcopy);
+    bm_skill_list_free(skills);
     qsort(hits, nh, sizeof *hits, cmp_hits);
     for (size_t i = 0; i < nh; i++) {
         if (i) buf_append_byte(out, '\n');
@@ -303,33 +455,26 @@ void tool_skills_read(const cJSON *args, buf_t *out, bool *is_error) {
         *is_error = true;
         return;
     }
-    char roots[2][BM_PATH_MAX];
-    size_t nroots = bm_skill_roots(roots);
+    bm_skill_t *skills = NULL;
+    size_t nskills = bm_skill_list(&skills);
     char path[BM_PATH_MAX] = "";
-    for (size_t r = 0; r < nroots && !path[0]; r++) {
-        size_t nn = 0;
-        char **names = bm_dir_names(roots[r], &nn);
-        for (size_t e = 0; names && e < nn && !path[0]; e++) {
-            char sk[BM_PATH_MAX];
-            if (bm_skill_file(roots[r], names[e], sk, sizeof sk)) {
-                if (!strcmp(names[e], name)) {
-                    snprintf(path, sizeof path, "%s", sk);
-                } else {
-                    /* no dir-name match: the frontmatter name decides */
-                    buf_t fb;
-                    buf_init(&fb);
-                    if (bm_read_whole(sk, &fb, BM_SEARCH_CAP) == 0) {
-                        char *nm = bm_fm_value(fb.data, fb.len, "name");
-                        if (nm && !strcmp(nm, name))
-                            snprintf(path, sizeof path, "%s", sk);
-                        free(nm);
-                    }
-                    buf_free(&fb);
-                }
+    for (size_t s = 0; s < nskills && !path[0]; s++) {
+        if (!strcmp(skills[s].id, name)) {
+            snprintf(path, sizeof path, "%s", skills[s].path);
+        } else {
+            /* no id match: the frontmatter name decides */
+            buf_t fb;
+            buf_init(&fb);
+            if (bm_read_whole(skills[s].path, &fb, BM_SEARCH_CAP) == 0) {
+                char *nm = bm_fm_value(fb.data, fb.len, "name");
+                if (nm && !strcmp(nm, name))
+                    snprintf(path, sizeof path, "%s", skills[s].path);
+                free(nm);
             }
+            buf_free(&fb);
         }
-        bm_dir_names_free(names, nn);
     }
+    bm_skill_list_free(skills);
     if (!path[0]) {
         buf_clear(out);
         buf_appendf(out, "no skill named '%s'", name);

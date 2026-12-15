@@ -253,9 +253,9 @@ bool bm_ensure_parent_dirs(const char *path) {
 /* ================= agent skills ================= */
 
 /* a skill is a directory holding a SKILL.md (yaml frontmatter with at
-   least name and description, then the body). two roots are scanned in
-   order: .agents/skills under the current working directory, then under
-   the home directory - the local one shadows the global one. */
+   least name and description, then the body) or a flat <name>.md file;
+   discovery walks .agents/skills from the current directory up to the
+   git root, then the home directory (see builtin/skills.c) */
 
 static void tool_files(const cJSON *args, buf_t *out, bool *is_error,
                        bool content, bool recurse, bool hidden) {

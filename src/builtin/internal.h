@@ -167,14 +167,22 @@ bool bm_ensure_parent_dirs(const char *path);
 
 /* ---- skills helpers (builtin/skills.c) ---- */
 
-/* the existing skill roots, search order (0..2 of them) */
-size_t bm_skill_roots(char roots[][BM_PATH_MAX]);
+/* a discovered skill: id is the lookup key (grouping dir name, or flat
+   file name minus .md), path the SKILL.md or flat .md file */
+typedef struct bm_skill {
+    char id[128];           /* lookup key */
+    char path[BM_PATH_MAX]; /* file path (SKILL.md or flat .md) */
+} bm_skill_t;
+/* the discovered skills in scan order (cwd .agents/skills, then parents
+   up to the git root, then ~/.agents/skills; first occurrence of an id
+   wins, later duplicates dropped); returns the count, *out malloc'd
+   (NULL when 0); free with bm_skill_list_free */
+size_t bm_skill_list(bm_skill_t **out);
+void bm_skill_list_free(bm_skill_t *l);
 /* read-only names of a directory's entries, sorted; free with
    bm_dir_names_free */
 char **bm_dir_names(const char *path, size_t *nout);
 void bm_dir_names_free(char **names, size_t n);
-/* SKILL.md path of dir entry (root/entry/SKILL.md), false if not one */
-bool bm_skill_file(const char *root, const char *entry, char *out, size_t sz);
 /* next '\n'-separated line [ls, ll) of s starting at *i */
 bool bm_next_line(const char *s, size_t len, size_t *i, const char **ls,
                   size_t *ll);
