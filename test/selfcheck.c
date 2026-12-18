@@ -6649,10 +6649,34 @@ static void test_repl(void) {
                   "repl: /helper-model without a helper draws its note");
             repl_session_free(&r);
             call_cfg_free(&c);
-        }
+            }
 
-        spawn_kill(&msp);
-    }
+            /* --helper-openai et al / --helper-api-base / --helper-key from
+            boot: the session runs, the seed rebuild (a /helper-model
+            inherit) keeps the overrides alive without a crash */
+            {
+            repl_opts_t he = ho;
+            he.helper_protocol = PROTO_ANTHROPIC;
+            he.helper_api_base = "http://127.0.0.1:1";
+            he.helper_key = "sk-helper-secret";
+            g_factory_wire = fwire_new(turns, 1);
+            repl_cfg(&c, PROTO_OPENAI);
+            free(c.api_base);
+            c.api_base = strdup(base);
+            r = repl_session_opt(&c, &he, "/helper-model\ninherit\nhi\n",
+                                 strlen("/helper-model\ninherit\nhi\n"));
+            check(r.rc == EXIT_OK,
+                  "repl: helper-endpoint session exits 0");
+            check(strstr(r.ob, "sk-helper-secret") == NULL,
+                  "repl: the helper key never renders");
+            check(strstr(r.ob, "helper model:") != NULL,
+                  "repl: the rebuild after inherit ran");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+            }
+
+            spawn_kill(&msp);
+            }
     {
         fturn_t turns[] = {
             { .recs = (const char *[]){
@@ -7911,7 +7935,74 @@ static void test_agent(void) {
         check(call_parse_ex(4, av5, &c, err, sizeof err, false) == 1 &&
                   strstr(err, "unknown flag '--helper-model'") != NULL,
               "agent: --helper-model is agent-only");
-    }
+        }
+
+        /* ---- --helper-openai / --helper-openai-responses /
+        --helper-anthropic, --helper-api-base, --helper-key: extraction,
+        compaction, errors, duplicates, missing values, masking ---- */
+        {
+        char err2[256] = "";
+        int hp = -2;
+        const char *hb = NULL;
+        char *hk = NULL;
+        /* the key is masked in place: argv copies must be writable */
+        char k0[] = "sk-helper", k1[] = "a", k2[] = "b";
+        char *av[] = {"--openai", "http://x",
+                      "--helper-anthropic", "--helper-api-base", "http://h",
+                      "--helper-key", k0, "--model", "m"};
+        int n = repl_helperllm_extract(9, av, &hp, &hb, &hk, err2,
+                                       sizeof err2);
+        check(n == 4, "agent: helper llm opts extracted, compacted to 4");
+        check(hp == PROTO_ANTHROPIC, "agent: --helper-anthropic taken");
+        check_str(hb ? hb : "", "http://h", "agent: --helper-api-base taken");
+        check_str(hk ? hk : "", "sk-helper", "agent: --helper-key taken");
+        check(strcmp(k0, "*********") == 0,
+              "agent: --helper-key masked out of argv");
+        check_str(av[2], "--model",
+                  "agent: helper llm opts compact argv in order");
+        free(hk);
+        hk = NULL;
+        char *av2[] = {"--helper-openai"};
+        hp = -2;
+        check(repl_helperllm_extract(1, av2, &hp, &hb, &hk, err2,
+                                     sizeof err2) == 0 &&
+                  hp == PROTO_OPENAI && hb == NULL && hk == NULL,
+              "agent: --helper-openai alone, base and key inherited");
+        char *av3[] = {"--helper-openai-responses"};
+        hp = -2;
+        check(repl_helperllm_extract(1, av3, &hp, &hb, &hk, err2,
+                                     sizeof err2) == 0 &&
+                  hp == PROTO_RESPONSES,
+              "agent: --helper-openai-responses taken");
+        char *av4[] = {"--helper-anthropic", "--helper-openai"};
+        hp = -2;
+        check(repl_helperllm_extract(2, av4, &hp, &hb, &hk, err2,
+                                     sizeof err2) == -1 &&
+                  strstr(err2, "protocol flag given twice") != NULL,
+              "agent: two helper protocol flags is a usage error");
+        char *av5[] = {"--helper-key", k1, "--helper-key", k2};
+        check(repl_helperllm_extract(4, av5, &hp, &hb, &hk, err2,
+                                     sizeof err2) == -1 &&
+                  strstr(err2, "--helper-key given twice") != NULL &&
+                  hk == NULL,
+              "agent: --helper-key twice is a usage error");
+        char *av6[] = {"--helper-api-base"};
+        check(repl_helperllm_extract(1, av6, &hp, &hb, &hk, err2,
+                                     sizeof err2) == -1 &&
+                  strstr(err2, "missing value for --helper-api-base") !=
+                      NULL,
+              "agent: a valueless --helper-api-base is a usage error");
+        char *av7[] = {"--helper-key"};
+        check(repl_helperllm_extract(1, av7, &hp, &hb, &hk, err2,
+                                     sizeof err2) == -1 &&
+                  strstr(err2, "missing value for --helper-key") != NULL,
+              "agent: a valueless --helper-key is a usage error");
+        /* the call parser does not know them: extraction owns the flags */
+        char *av8[] = {"--openai", "http://x", "--helper-key", "k"};
+        check(call_parse_ex(4, av8, &c, err, sizeof err, false) == 1 &&
+                  strstr(err, "unknown flag '--helper-key'") != NULL,
+              "agent: --helper-key is agent-only");
+        }
 
     /* ---- --bell / --end-turn-command: extraction, compaction, errors -- */
     {
@@ -8075,8 +8166,41 @@ static void test_agent(void) {
                   "helper seed: no plugin state in the seed");
             unlink(seedp3);
             unlink(cfgp3);
-        }
-        repl_helper_cleanup(seedp, cfgp);
+            }
+            /* the helper's own endpoint: a cfg view with the protocol, base
+            and key swapped writes them into the seed's llm record, the
+            model/effort untouched */
+            {
+            call_cfg_t hc;
+            memset(&hc, 0, sizeof hc);
+            hc.protocol = PROTO_ANTHROPIC;
+            hc.api_base = "http://helper-base";
+            hc.key = "sk-helper-seed";
+            hc.max_tokens = -1;
+            char seedp4[512] = "", cfgp4[512] = "";
+            cJSON *srv4 = NULL;
+            e = engine_new(NULL, NULL);
+            check(repl_helper_build(&hc, "sys text", base, "/bin", false,
+                                    NULL, 10.0, true, e, seedp4,
+                                    sizeof seedp4, cfgp4, sizeof cfgp4,
+                                    &srv4, false) == EXIT_OK,
+                  "helper: build ok (own endpoint case)");
+            if (srv4) cJSON_Delete(srv4);
+            engine_free(e);
+            char got[8192];
+            slurp_file(seedp4, got, sizeof got);
+            check(strstr(got, "\"endpoint_protocol\":\"anthropic\"") != NULL,
+                  "helper seed: the helper's own protocol");
+            check(strstr(got, "http://helper-base") != NULL,
+                  "helper seed: the helper's own api base");
+            check(strstr(got, "\"api_key\":\"sk-helper-seed\"") != NULL,
+                  "helper seed: the helper's own api key");
+            check(strstr(got, "http://x") == NULL,
+                  "helper seed: the session's base is gone");
+            unlink(seedp4);
+            unlink(cfgp4);
+            }
+            repl_helper_cleanup(seedp, cfgp);
         {
             FILE *f = fopen(seedp, "r");
             check(f == NULL, "helper: seed temp removed");

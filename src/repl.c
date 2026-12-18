@@ -1089,8 +1089,15 @@ typedef struct slash_state {
                                  flags or /helper-model set it; NULL =
                                  inherit the session's (cfg copy) */
     char *h_effort;           /* owned: the helper's own reasoning
-                                 effort, /helper-thinking's; NULL =
-                                 inherit the session's */
+                                  effort, /helper-thinking's; NULL =
+                                  inherit the session's */
+    int h_proto;              /* the helper's own endpoint protocol
+                                  (--helper-openai et al); -1 = inherit
+                                  the session's */
+    char *h_base;             /* owned: the helper's own api base
+                                  (--helper-api-base); NULL = inherit */
+    char *h_key;              /* owned: the helper's own api key
+                                  (--helper-key); NULL = inherit */
     cJSON **pending_images;   /* owned image blocks, argv order */
     size_t npending, cappending;
     bool new_marker; /* /new ran: the next user record's plugin event
@@ -1446,11 +1453,25 @@ static char **cfg_ptr(slash_state_t *sl, const char *field) {
                                    : &sl->cfg.reasoning_effort;
 }
 
+/* the helper's cfg view: the session's fields with the helper's own
+    overrides standing in (--helper-model, --helper-reasoning-effort,
+    --helper-openai et al, --helper-api-base, --helper-key). shallow
+    copy: the strings outlive the call - the slash state owns them */
+static call_cfg_t helper_cfg_view(const slash_state_t *sl) {
+    call_cfg_t hc = sl->cfg;
+    if (sl->h_model) hc.model = sl->h_model;
+    if (sl->h_effort) hc.reasoning_effort = sl->h_effort;
+    if (sl->h_proto != -1) hc.protocol = sl->h_proto;
+    if (sl->h_base) hc.api_base = sl->h_base;
+    if (sl->h_key) hc.key = sl->h_key;
+    return hc;
+}
+
 /* drop the helper entry from the live tools record, rewrite its seed
-   and proxy-config files from the cfg copy, re-add it - the reconcile
-   respawns the child on the fresh seed. the seed's llm carries the
-   helper's own overrides (h_model/h_effort) when set, the session's
-   fields otherwise. 0 rebuilt, 2 failure (message already drawn) */
+    and proxy-config files from the cfg copy, re-add it - the reconcile
+    respawns the child on the fresh seed. the seed's llm carries the
+    helper's own overrides (h_model/h_effort) when set, the session's
+    fields otherwise. 0 rebuilt, 2 failure (message already drawn) */
 static int helper_rebuild(slash_state_t *sl, engine_t *e) {
     dspy_t *d = sl->d;
     if (e->tools_cfg) {
@@ -1471,9 +1492,7 @@ static int helper_rebuild(slash_state_t *sl, engine_t *e) {
     /* the rebuild's cfg view: the helper's own overrides stand in the
        session's fields for the seed's llm record (shallow copy, the
        strings outlive the call - the slash state owns them) */
-    call_cfg_t hc = sl->cfg;
-    if (sl->h_model) hc.model = sl->h_model;
-    if (sl->h_effort) hc.reasoning_effort = sl->h_effort;
+    call_cfg_t hc = helper_cfg_view(sl);
     /* the rewrite: the old seed and cfg files (their children hold no
        descriptors - each read its file fully at startup) go first, the
        rebuild fills the slots with its own fresh temps */
@@ -2353,6 +2372,19 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
         sl.h_effort = strdup(o->helper_effort);
         if (!sl.h_effort) goto done;
     }
+    /* the helper's own endpoint and key (--helper-openai et al,
+       --helper-api-base, --helper-key): the protocol override is a
+       value (-1 = none), the two strings NULL keeps inherited. armed
+       only when the helper rides along (--no-helper drops the lot) */
+    sl.h_proto = o->helper_tool ? o->helper_protocol : -1;
+    if (o->helper_tool && o->helper_api_base) {
+        sl.h_base = strdup(o->helper_api_base);
+        if (!sl.h_base) goto done;
+    }
+    if (o->helper_tool && o->helper_key) {
+        sl.h_key = strdup(o->helper_key);
+        if (!sl.h_key) goto done;
+    }
 
     rc = call_compile(&cfg, e, exe_path);
     if (rc) goto done;
@@ -2464,9 +2496,7 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
            not the session's. the seed's llm carries the helper's own
            overrides when the flags set them (the cfg view's fields
            swap, the strings stay the slash state's) */
-        call_cfg_t hc = cfg;
-        if (sl.h_model) hc.model = sl.h_model;
-        if (sl.h_effort) hc.reasoning_effort = sl.h_effort;
+           call_cfg_t hc = helper_cfg_view(&sl);
         cJSON *helper_srv = NULL;
         rc = repl_helper_build(&hc, prompt_system_prompts_helper,
                                e->tools_cfg, exe_path, o->full_tools,
@@ -2738,6 +2768,8 @@ done:
     free(sl.effort); /* the cfg copy's reasoning effort, /thinking's */
     free(sl.h_model); /* the helper's own model override */
     free(sl.h_effort); /* the helper's own effort override */
+    free(sl.h_base);  /* the helper's own api base override */
+    free(sl.h_key);   /* the helper's own api key override */
     /* the dspy sink's strdup'd brief state (agent display) */
     dspy_brief_flush(&sink.d); /* held request lines, not lost */
     dspy_md_free(&sink.d);
@@ -3029,11 +3061,73 @@ int repl_helperopts_extract(int argc, char **argv, const char **model,
             continue;
         }
         argv[n++] = argv[i];
-    }
-    return n;
-}
+        }
+        return n;
+        }
 
-/* pull --plugin <cmd> (repeatable), --plugin-timeout <sec> and
+        /* pull --helper-openai | --helper-openai-responses | --helper-anthropic
+        (the three share one slot: at most one), --helper-api-base <url> and
+        --helper-key <token> out of the agent flag range, in place. the key
+        is dup'd and its argv copy masked (ps/htop), the pattern of
+        --brave-key. returns the compacted count, or -1 with err filled */
+        int repl_helperllm_extract(int argc, char **argv, int *proto_out,
+                           const char **api_base, char **key_out,
+                           char *err, size_t errsz) {
+        int n = 0;
+        *proto_out = -1;
+        *api_base = NULL;
+        *key_out = NULL;
+        for (int i = 0; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--helper-openai") ||
+            !strcmp(a, "--helper-openai-responses") ||
+            !strcmp(a, "--helper-anthropic")) {
+            if (*proto_out != -1) {
+                snprintf(err, errsz, "helper protocol flag given twice");
+                free(*key_out);
+                *key_out = NULL;
+                return -1;
+            }
+            *proto_out = !strcmp(a, "--helper-anthropic") ? PROTO_ANTHROPIC
+                          : !strcmp(a, "--helper-openai") ? PROTO_OPENAI
+                                                          : PROTO_RESPONSES;
+            continue;
+        }
+        if (!strcmp(a, "--helper-api-base") || !strcmp(a, "--helper-key")) {
+            bool is_base = a[9] == 'a'; /* --helper-api-base vs
+                                           --helper-key (char 9) */
+            const char *nm = is_base ? "--helper-api-base" : "--helper-key";
+            if (is_base ? *api_base != NULL : *key_out != NULL) {
+                snprintf(err, errsz, "%s given twice", nm);
+                free(*key_out);
+                *key_out = NULL;
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for %s", nm);
+                free(*key_out);
+                *key_out = NULL;
+                return -1;
+            }
+            if (is_base) {
+                *api_base = argv[i + 1];
+            } else {
+                *key_out = strdup(argv[i + 1]);
+                if (!*key_out) {
+                    snprintf(err, errsz, "out of memory");
+                    return -1;
+                }
+                argv_mask_secret("--key", argv[i + 1]);
+            }
+            i++;
+            continue;
+        }
+        argv[n++] = argv[i];
+        }
+        return n;
+        }
+
+        /* pull --plugin <cmd> (repeatable), --plugin-timeout <sec> and
    --plugin-timeout-default <allow|deny> out of the repl/agent flag
    range, in place. the commands join into one '|'-separated string
    (a '|' inside a command line would split wrong - plugin commands
@@ -3168,6 +3262,9 @@ static void agent_usage(FILE *out) {
           "[--no-helper]\n"
           "                [--helper-model <name>] "
           "[--helper-reasoning-effort <value>]\n"
+          "                [--helper-openai | --helper-openai-responses | "
+          "--helper-anthropic]\n"
+          "                [--helper-api-base <url>] [--helper-key <token>]\n"
           "                [--no-deepwiki] [--read-only] [--vision] [--bell]\n"
           "                [--brave-key <token>] "
           "[--plugin <command>]... "
@@ -3188,6 +3285,9 @@ int cmd_agent_repl(int argc, char **argv) {
     char *brave_key = NULL;
     const char *endcmd = NULL;
     const char *helper_model = NULL, *helper_effort = NULL;
+    int helper_proto = -1;
+    const char *helper_base = NULL;
+    char *helper_key = NULL;
     char *plugin_cmds = NULL;
     double plugin_timeout = 10.0;
     bool plugin_deny = true;
@@ -3227,6 +3327,13 @@ int cmd_agent_repl(int argc, char **argv) {
                 n = -1;
             else {
             n = p; /* the compacted count (values taken above) */
+            int k = repl_helperllm_extract(n, argv + 2, &helper_proto,
+                                           &helper_base, &helper_key, err,
+                                           sizeof err);
+            if (k < 0)
+                n = -1;
+            else {
+            n = k; /* the compacted count (same rule) */
             int w = repl_nodeepwiki_extract(n, argv + 2, err, sizeof err);
             if (w < 0)
                 n = -1;
@@ -3278,6 +3385,13 @@ int cmd_agent_repl(int argc, char **argv) {
                                          session's */
                                       .helper_model = helper_model,
                                       .helper_effort = helper_effort,
+                                      /* the helper's own endpoint
+                                         protocol, api base and key when
+                                         the flags set them; unset
+                                         inherits the session's */
+                                      .helper_protocol = helper_proto,
+                                      .helper_api_base = helper_base,
+                                      .helper_key = helper_key,
                                       /* the bundled deepwiki server rides
                                          along unless --no-deepwiki */
                                       .deepwiki_tool = w != 1,
@@ -3300,21 +3414,24 @@ int cmd_agent_repl(int argc, char **argv) {
                     call_cfg_free(&c);
                     free(plugin_cmds);
                     free(brave_key);
+                    free(helper_key);
                     return rc;
-                }
-            }
-        }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
-free(plugin_cmds);
-free(brave_key);
-fprintf(stderr, "llmkit agent: %s\n", err);
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    }
+                    free(plugin_cmds);
+                    free(brave_key);
+                    free(helper_key);
+                    fprintf(stderr, "llmkit agent: %s\n", err);
     agent_usage(stderr);
     return EXIT_OUT_OF_CHANNEL;
 }
