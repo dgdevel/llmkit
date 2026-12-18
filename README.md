@@ -24,6 +24,7 @@ $ llmkit agent --openai http://localhost:9931/v1 --conversation-store ~/chats/pr
 ```
 
 - Persistence: Use `--conversation-store <file>` to save your chat history and resume it later.
+- Custom instructions: `--instructions '<text>'` appends your own instructions to the agent's system prompt as one extra block, after the built-in prompt, `AGENTS.md` and `USER.md`. Unlike `--system-prompt`, the bundled agent prompt stays. The block survives `/new`. Example: `--instructions 'Answer in Italian, be terse.'`
 - Safety: Use `--read-only` to hide the file-writing built-in tools (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`). Search and read tools stay. The helper subagent inherits the restriction.
 - Notifications: `--bell` rings the terminal bell when the llm ends a turn (both `repl` and `agent`). `--end-turn-command '<command>'` runs a shell command instead, for example `--end-turn-command 'notify-send llmkit done'`. They fire on every turn end: success, interruption, or failure.
 - Helper setup: `--helper-model <name>` and `--helper-reasoning-effort <value>` give the `helper` subagent its own model and reasoning effort from boot. Without them the helper inherits the session's. The `/helper-model` and `/helper-thinking` commands change them mid-session (`inherit` follows the session again).

@@ -12,7 +12,9 @@
    as a second system content block, and --conversation-store persists
    the conversation as jsonl - the runner's record catalogue - replaying
    an existing file's records through the prettyprint renderer before
-   the first prompt. */
+   the first prompt. the session's system blocks in order: the bundled
+   (or --system-prompt) prompt, the headstart listing, AGENTS.md,
+   USER.md, and --instructions <text> last. */
 #include "llmkit.h"
 #include "prompts.gen.h"
 
@@ -1934,6 +1936,10 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
         int rc = inject_user_md(e, NULL, NULL);
         if (rc) return 1;
     }
+    if (sl->o->instructions && *sl->o->instructions) {
+        int rc = system_append_block(e, NULL, sl->o->instructions);
+        if (rc) return 1;
+    }
     dspy_ensure_nl(d);
     dspy_write_str(d, "new conversation\n");
     sl->new_marker = true; /* the next prompt reports source "new" */
@@ -2423,6 +2429,12 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
     }
     if (o->user_md) {
         rc = inject_user_md(e, NULL, NULL);
+        if (rc) goto done;
+    }
+    if (o->instructions && *o->instructions) {
+        /* --instructions: the user's own additions ride last, after
+           AGENTS.md and USER.md */
+        rc = system_append_block(e, NULL, o->instructions);
         if (rc) goto done;
     }
     if (o->builtin_mcp) {
@@ -3059,11 +3071,37 @@ int repl_helperopts_extract(int argc, char **argv, const char **model,
             *slot = argv[i + 1];
             i++;
             continue;
-        }
-        argv[n++] = argv[i];
-        }
-        return n;
-        }
+            }
+            argv[n++] = argv[i];
+            }
+            return n;
+            }
+
+            /* pull --instructions <text> out of the agent flag range, in place.
+               returns the compacted count, or -1 with err filled (duplicate, or a
+               missing value) */
+            int repl_instructions_extract(int argc, char **argv, const char **instructions,
+                                          char *err, size_t errsz) {
+                int n = 0;
+                *instructions = NULL;
+                for (int i = 0; i < argc; i++) {
+                    if (!strcmp(argv[i], "--instructions")) {
+                        if (*instructions) {
+                            snprintf(err, errsz, "--instructions given twice");
+                            return -1;
+                        }
+                        if (i + 1 >= argc) {
+                            snprintf(err, errsz, "missing value for --instructions");
+                            return -1;
+                        }
+                        *instructions = argv[i + 1];
+                        i++;
+                        continue;
+                    }
+                    argv[n++] = argv[i];
+                }
+                return n;
+            }
 
         /* pull --helper-openai | --helper-openai-responses | --helper-anthropic
         (the three share one slot: at most one), --helper-api-base <url> and
@@ -3255,6 +3293,7 @@ static void agent_usage(FILE *out) {
           "[--max-tokens <n>]\n"
           "                [--reasoning-effort <value>] "
           "[--system-prompt <text>]\n"
+          "                [--instructions <text>]\n"
           "                [--header <name=value>]...\n"
           "                [--mcp-proxy <config>]... "
           "[--terminal-tool <name.tool>]...\n"
@@ -3288,6 +3327,7 @@ int cmd_agent_repl(int argc, char **argv) {
     int helper_proto = -1;
     const char *helper_base = NULL;
     char *helper_key = NULL;
+    const char *instructions = NULL;
     char *plugin_cmds = NULL;
     double plugin_timeout = 10.0;
     bool plugin_deny = true;
@@ -3334,6 +3374,12 @@ int cmd_agent_repl(int argc, char **argv) {
                 n = -1;
             else {
             n = k; /* the compacted count (same rule) */
+            int q = repl_instructions_extract(n, argv + 2, &instructions,
+                                              err, sizeof err);
+            if (q < 0)
+                n = -1;
+            else {
+            n = q; /* the compacted count (same rule) */
             int w = repl_nodeepwiki_extract(n, argv + 2, err, sizeof err);
             if (w < 0)
                 n = -1;
@@ -3368,6 +3414,7 @@ int cmd_agent_repl(int argc, char **argv) {
                                       .agents_md = true,
                                       .user_md = true,
                                       .headstart = true,
+                                      .instructions = instructions,
                                       .store = store,
                                       .llm_retry = true,
                                       .full_tools = v == 1,
@@ -3416,6 +3463,7 @@ int cmd_agent_repl(int argc, char **argv) {
                     free(brave_key);
                     free(helper_key);
                     return rc;
+                    }
                     }
                     }
                     }

@@ -7799,6 +7799,88 @@ static void test_agent(void) {
               "agent: no USER.md block when neither file exists");
         repl_session_free(&r);
         call_cfg_free(&c);
+
+        /* --instructions: one more text block, rides after AGENTS.md
+           (AGENTS.md was written above and still exists) */
+        {
+            repl_opts_t oi = o;
+            oi.instructions = "Always answer in Italian.\n";
+            g_factory_wire = fwire_new(turns, 1);
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &oi, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: instructions session exits 0");
+            {
+                buf_t want;
+                buf_init(&want);
+                buf_appendf(&want, "%s\n"
+                                   "##### Content of AGENTS.md #####\n"
+                                   "Keep answers short.\n"
+                                   "\n" /* the block join after the file's nl */
+                                   "Always answer in Italian.\n",
+                            prompt_system_prompts_agent);
+                check_str(g_seen_system, want.data ? want.data : "",
+                          "agent: --instructions rides as the block after "
+                          "AGENTS.md");
+                buf_free(&want);
+            }
+            repl_session_free(&r);
+            call_cfg_free(&c);
+        }
+
+        /* no --instructions: no instructions block */
+        g_factory_wire = fwire_new(turns, 1);
+        repl_cfg(&c, PROTO_OPENAI);
+        r = repl_session_opt(&c, &o, "hi\n", 3);
+        check(r.rc == EXIT_OK, "agent: no-instructions session exits 0");
+        check(strstr(g_seen_system, "Italian") == NULL,
+              "agent: no instructions block without --instructions");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+
+        /* /new rebuilds the boot blocks, the instructions ride again */
+        {
+            fturn_t nturns[] = {
+                { .recs = (const char *[]){
+                      "{\"type\":\"response\",\"text\":\"ok\",\"partial\":false}"},
+                  .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+                { .recs = (const char *[]){
+                      "{\"type\":\"response\",\"text\":\"ok\",\"partial\":false}"},
+                  .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+            };
+            repl_opts_t oi = o;
+            oi.instructions = "Always answer in Italian.\n";
+            g_factory_wire = fwire_new(nturns, 2);
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &oi, "hi\n/new\nhi\n", 9);
+            check(r.rc == EXIT_OK, "agent: /new instructions session exits 0");
+            check(strstr(r.ob, "new conversation") != NULL,
+                  "agent: /new draws its line");
+            check(strstr(g_seen_system, "Always answer in Italian.") != NULL,
+                  "agent: /new keeps the --instructions block");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+        }
+
+        /* --instructions extraction: the pair leaves the range, the
+           duplicates and the missing value are usage errors */
+        {
+            char err[256];
+            char *av[] = {"x", "--instructions", "be terse", "y"};
+            const char *ins = NULL;
+            int rn = repl_instructions_extract(4, av, &ins, err, sizeof err);
+            check(rn == 2 && ins && !strcmp(ins, "be terse") &&
+                      !strcmp(av[0], "x") && !strcmp(av[1], "y"),
+                  "agent: instructions extraction compacts the range");
+            char *av2[] = {"--instructions", "a", "--instructions", "b"};
+            check(repl_instructions_extract(4, av2, &ins, err, sizeof err) ==
+                      -1 && strstr(err, "given twice") != NULL,
+                  "agent: --instructions twice is a usage error");
+            char *av3[] = {"--instructions"};
+            check(repl_instructions_extract(1, av3, &ins, err, sizeof err) ==
+                      -1 && strstr(err, "missing value") != NULL,
+                  "agent: --instructions without a value is a usage error");
+        }
+
         /* clean the .agents dir before the headstart test: it asserts
            on the directory listing content */
         system("rm -rf /tmp/llmkit-test-agent/empty/.agents");

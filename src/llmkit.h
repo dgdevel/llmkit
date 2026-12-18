@@ -1133,6 +1133,8 @@ typedef struct repl_opts {
                                    content block, after the prompt */
     bool user_md;               /* inject .agents/USER.md (cwd then
                                    $HOME) as a block after AGENTS.md */
+    const char *instructions;   /* agent --instructions: one more text block
+                                   after USER.md, the user's own additions */
     bool headstart;             /* agent: the working directory's listing
                                    (files_list(".", ".*", false, true)) as
                                    an extra system block, before AGENTS.md */
@@ -1232,6 +1234,12 @@ int repl_nohelper_extract(int argc, char **argv, char *err, size_t errsz);
     compacted count, or -1 with err filled */
 int repl_helperopts_extract(int argc, char **argv, const char **model,
                             const char **effort, char *err, size_t errsz);
+/* pull --instructions <text> out of the agent flag range, in place;
+    NULL keeps it unset. returns the compacted count, or -1 with err
+    filled */
+int repl_instructions_extract(int argc, char **argv,
+                              const char **instructions, char *err,
+                              size_t errsz);
 /* pull --helper-openai | --helper-openai-responses | --helper-anthropic
     (one at most), --helper-api-base <url> and --helper-key <token> out
     of the agent flag range, in place; *proto_out -1, NULL strings keep
