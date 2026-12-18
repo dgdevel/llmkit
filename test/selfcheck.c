@@ -7800,6 +7800,25 @@ static void test_agent(void) {
         repl_session_free(&r);
         call_cfg_free(&c);
 
+        /* --no-helper: cmd_agent_repl hands the no-helper variant of the
+           agent prompt down as the default; it rides as the first system
+           block, its workflow names no helper */
+        {
+            repl_opts_t on = o;
+            on.default_prompt = prompt_system_prompts_agent_nohelper;
+            on.helper_tool = false;
+            g_factory_wire = fwire_new(turns, 1);
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &on, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: no-helper prompt session exits 0");
+            check(strstr(g_seen_system,
+                         prompt_system_prompts_agent_nohelper) ==
+                      g_seen_system,
+                  "agent: --no-helper compiles the no-helper variant");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+        }
+
         /* --instructions: one more text block, rides after AGENTS.md
            (AGENTS.md was written above and still exists) */
         {
@@ -11221,7 +11240,60 @@ static void test_acp_turn(void) {
 
     acp_test_state_free(st);
     g_acp_wire_factory = NULL;
-}
+    }
+
+    /* --bundle full: the session attaches the no-helper variant of the agent
+    prompt (acp sessions have no helper subagent to delegate to) */
+    static void test_acp_bundle_prompt(void) {
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    g_factory_wire = fwire_new(turns, 1);
+    g_acp_wire_factory = acp_ftool_factory;
+
+    void *st = acp_test_state_new("--openai http://x --bundle full");
+    check(st != NULL, "acp: bundle test state builds");
+
+    char *ob = acp_serve_one(
+        st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+            "\"params\":{\"cwd\":\"/tmp/llmkit-test-agent/empty\","
+            "\"mcpServers\":[]}}");
+    char sid[80] = "";
+    {
+        const char *q = ob ? strstr(ob, "\"sessionId\":\"") : NULL;
+        if (q) {
+            q += strlen("\"sessionId\":\"");
+            size_t i = 0;
+            while (q[i] && q[i] != '"' && i + 1 < sizeof sid) {
+                sid[i] = q[i];
+                i++;
+            }
+            sid[i] = '\0';
+        }
+    }
+    free(ob);
+    check(sid[0] != '\0', "acp: bundle session id");
+
+    char line[512];
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+             "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+             "[{\"type\":\"text\",\"text\":\"hi\"}]}}",
+             sid);
+    ob = acp_serve_one(st, line);
+    check(ob && strstr(ob, "the answer") != NULL,
+          "acp: bundle turn runs");
+    free(ob);
+    /* the prompt block leads the system record: no helper to name */
+    check(strstr(g_seen_system, prompt_system_prompts_agent_nohelper) ==
+              g_seen_system,
+          "acp: the bundled no-helper agent prompt is compiled in");
+
+    acp_test_state_free(st);
+    g_acp_wire_factory = NULL;
+    }
 
 /* --brave-key parses like the other value flags: accepted once (with
    and without --bundle), rejected twice and without a value */
@@ -11246,6 +11318,7 @@ static void test_acp(void) {
     test_acp_translation();
     test_acp_dispatch();
     test_acp_turn();
+    test_acp_bundle_prompt();
     test_acp_brave_key();
 }
 

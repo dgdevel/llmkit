@@ -602,9 +602,11 @@ static int acp_session_bundle(acp_state_t *st, acp_session_t *s,
                               call_cfg_t *c) {
     engine_t *e = s->e;
     /* the bundled default prompt: an explicit --system-prompt replaces
-       it (call_compile already applied the flag's own) */
+        it (call_compile already applied the flag's own). the acp session
+        never attaches the helper subagent: the no-helper variant of the
+        agent prompt rides, its workflow names no tool to delegate to */
     if (!c->system) {
-        c->system = (char *)prompt_system_prompts_agent;
+        c->system = (char *)prompt_system_prompts_agent_nohelper;
         int rc = call_compile(c, e, st->exe_path);
         c->system = NULL;
         if (rc) return rc;

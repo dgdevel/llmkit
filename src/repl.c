@@ -3408,7 +3408,9 @@ int cmd_agent_repl(int argc, char **argv) {
                     char exe[4096];
                     self_exe(exe, sizeof exe, argv ? argv[0] : NULL);
                     repl_opts_t o = { .default_prompt =
-                                          prompt_system_prompts_agent,
+                                          h == 1
+                                              ? prompt_system_prompts_agent_nohelper
+                                              : prompt_system_prompts_agent,
                                       .builtin_mcp = true,
                                       .skill_inject = true,
                                       .agents_md = true,
