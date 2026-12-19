@@ -62,8 +62,8 @@ Session control commands, entered at the prompt:
 | `/help` | List the session commands | Yes |
 | `/models` | Pick the model of the session | Yes |
 | `/thinking` | Pick the reasoning effort of the session | Yes |
-| `/helper-model` | Pick the model of the helper subagent | Yes |
-| `/helper-thinking` | Pick the reasoning effort of the helper | Yes |
+| `/helper-model` | Pick the model of the helper subagent | No  |
+| `/helper-thinking` | Pick the reasoning effort of the helper | No  |
 | `/cd` | Change the working directory | Yes |
 | `/new` | Start a fresh conversation | Yes |
 | `/compaction` | Shrink the conversation: drop tool results, tool calls, reasoning | Yes |
