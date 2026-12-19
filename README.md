@@ -1,154 +1,163 @@
 # llmkit
 
-`llmkit` is a single tool for interacting with Large Language Models (LLMs) and Model Context Protocol (MCP) servers directly from your shell.
+`llmkit` is a single static-purpose executable for interacting with Large Language Models (LLMs) and Model Context Protocol (MCP) servers from the command line.
 
-## Getting Started
+It supports cross-platform operation on **Linux**, **Windows**, and **macOS**. The engine speaks **OpenAI-compatible** and **Anthropic** protocols and implements the **Model Context Protocol (MCP)** specifications with support for multiple transports (stdio, HTTP, SSE).
 
-### Interactive Chat (REPL)
-The `repl` command is the way to use `llmkit`: a live chat interface where you can see thinking and tool calls as they happen.
+## The Executable and Commands
 
-```sh
-$ llmkit repl --openai http://localhost:9931/v1
-```
+`llmkit` provides several front-ends to interact with models and MCP servers:
 
-- Navigation: Use `/help` for commands, `/models` to change the model, `/thinking` to pick the reasoning effort, `/helper-model` and `/helper-thinking` to give the helper subagent its own setup, and `/new` to start a fresh conversation.
-- Images: `/image <path>` attaches a picture to the next message. `llmkit call --image <path>` / `--image-url <url>` do the same on one-off calls. Start the repl/agent/call with `--vision` and the model gets a `load_image(path)` tool to pull in images itself.
-- Files: Start a word with `@` and press Tab to autocomplete file or directory paths.
-- Controls: Ctrl-C stops the current turn. Ctrl-D exits.
-
-### AI Agent with Tools
-The `agent` command is a version of the chat that includes built-in MCP tools (web search, file management, process execution, and skills). It also reads instructions from an `AGENTS.md` file in your current directory, plus optional user info from `.agents/USER.md` (current dir first, then the home dir, first found wins).
-
-```sh
-$ llmkit agent --openai http://localhost:9931/v1 --conversation-store ~/chats/project.jsonl
-```
-
-- Persistence: Use `--conversation-store <file>` to save your chat history and resume it later.
-- Custom instructions: `--instructions '<text>'` appends your own instructions to the agent's system prompt as one extra block, after the built-in prompt, `AGENTS.md` and `USER.md`. Unlike `--system-prompt`, the bundled agent prompt stays. The block survives `/new`. Example: `--instructions 'Answer in Italian, be terse.'`
-- Safety: Use `--read-only` to hide the file-writing built-in tools (`file_create`, `file_edit`, `file_delete`, `file_copy`, `file_move`, `download`). Search and read tools stay. The helper subagent inherits the restriction.
-- Notifications: `--bell` rings the terminal bell when the llm ends a turn (both `repl` and `agent`). `--end-turn-command '<command>'` runs a shell command instead, for example `--end-turn-command 'notify-send llmkit done'`. They fire on every turn end: success, interruption, or failure.
-- Helper setup: `--helper-model <name>` and `--helper-reasoning-effort <value>` give the `helper` subagent its own model and reasoning effort from boot. Without them the helper inherits the session's. The `/helper-model` and `/helper-thinking` commands change them mid-session (`inherit` follows the session again).
-- Helper endpoint: `--helper-openai`, `--helper-openai-responses` or `--helper-anthropic` (one at most) switch the `helper` subagent to another protocol; `--helper-api-base <url>` gives it its own base URL; `--helper-key <token>` its own api key. Each unset flag inherits the session's setting. Example: a cheap local model on the same gateway as the main one - `--helper-openai --helper-api-base http://localhost:8080/v1`.
-- Safeguards: `--plugin '<command>'` (repeatable) attaches a stdio json-rpc plugin that watches the conversation and can block tool calls, tool results and prompts - see [docs/plugins.md](docs/plugins.md) and [examples/plugin-audit](examples/plugin-audit). `--plugin-timeout <sec>` (default 10, `0` = forever) bounds each plugin round trip; `--plugin-timeout-default allow|deny` (default `deny`) picks the verdict when a plugin times out, dies or answers garbage. The `helper` subagent inherits the session's plugins.
-
-### One-off Calls
-For scripts or simple questions, use the `call` command. It takes one prompt and returns one answer.
-
-```sh
-$ llmkit call --openai http://localhost:9931/v1 \
-      --system-prompt "You are a helpful assistant" \
-      --prompt "hello, how are you?"
-```
-
-- Piping: Use `--prompt -` to read from stdin:
-  `ANSWER=$(llmkit call --openai "$API_BASE" --prompt - < input.txt)`
-
-## Advanced Tools
-
-### Integration and Automation
-- `runner`: For external applications. It reads JSONL records from stdin and writes JSONL records to stdout.
-- `agent-as-tool`: Exposes an agent conversation as a single tool for other MCP servers.
-- `mcp-proxy`: Curates and re-describes upstream MCP servers.
-
-### MCP Server Management
-- `builtin-mcp`: A built-in server providing tools for web search, file operations, process control, and skills.
-- `mcp-repl`: A debugging console to test tools from a specific MCP server.
-
-```sh
-$ llmkit mcp-repl --stdio 'llmkit builtin-mcp'
-Tools available:
-web_search(string keywords): Search on the internet
-- string keywords: Space-separated search keywords
-web_fetch(string url): Fetch a web page
-[...]
-> web_search("a test search")
-URL: https://www.geeksforgeeks.org/machine-learning/generate-and-test-search/
-Description: Introduction: Generate and Test Search is a heuristic search technique based on Depth First Search with Backtracking which guarantees to find a solution if done systematically and there exists a solution. In this technique, all the solutions are generated and tested for the best solution.
-
-[...]
-> 
-```
-
-### Monitoring and Debugging
-- `prettyprint`: Renders a recorded JSONL conversation file into a human-readable format.
-- `compaction`: Compacts a recorded JSONL conversation: replaces tool response content, drops tool and thinking records at higher levels.
-- `proxy`: A local HTTP server that forwards traffic to an LLM and prints the conversation to your terminal in real-time.
-- `models`: Lists available models from an endpoint.
-
-## Command Line Reference
-
-### General Commands
 | Command | Description |
 |---|---|
-| `runner` | Process JSONL conversation streams |
-| `agent-as-tool <seed.jsonl>` | Wrap a conversation as an MCP tool |
-| `mcp-proxy <config.jsonl>` | Proxy and filter MCP servers |
-| `builtin-mcp` | Start built-in MCP tools server |
-| `call <flags>` | One-shot prompt/response |
-| `repl <flags>` | Interactive chat |
-| `mcp-repl <flags>` | Interactive MCP tool console |
-| `prettyprint [file.jsonl]` | Human-readable conversation viewer |
-| `compaction [--level N] [file.jsonl]` | Compact a conversation: 1 replace tool responses, 2 drop tool records, 3 drop reasoning |
-| `proxy <flags>` | HTTP LLM proxy with live terminal output |
-| `models <flags>` | List models of an endpoint |
-| `help` | Show usage |
-| `version` | Show version |
-| `update` | Check and apply updates |
+| `agent` | AI chat with built-in MCP tools, context files, and persistent history |
+| `mcp-repl` | Debugging console to test tools from a specific MCP server |
+| `repl` | Standard interactive chat interface |
+| `call` | One-shot prompt/response for scripts and simple questions |
+| `runner` | Automation tool that processes JSONL conversation streams |
+| `agent-as-tool` | Wrap an existing conversation as an MCP tool |
+| `mcp-proxy` | Proxy and filter multiple upstream MCP servers. See [docs/mcp-proxy-config.md](docs/mcp-proxy-config.md) |
+| `builtin-mcp` | Start the built-in MCP tools server |
+| `prettyprint` | Render recorded JSONL conversations into human-readable format |
+| `compaction` | Compact JSONL conversation logs by removing redundant records |
+| `proxy` | HTTP LLM proxy that outputs conversation real-time to terminal |
+| `models` | List available models from a given endpoint |
+| `version` | Show current version |
+| `help` | Show usage information |
 
-### Call and REPL Flags
+For prebuilt binaries for Linux (Debian, Fedora, Arch), Windows, and macOS, visit the [Releases section on GitHub](https://github.com/dgdevel/llmkit/releases).
+
+## AI Agent (`agent`)
+
+The `agent` command is an enhanced version of the chat designed for task completion:
+
+- **Built-in Tools**: Includes tools for web search, file management, process execution, and skills. See [docs/builtin-mcp.md](docs/builtin-mcp.md) for full tool specifications.
+- **Context Files**: Automatically reads instructions from `AGENTS.md` in the current directory and user-specific info from `.agents/USER.md` (searches current dir then home dir).
+- **Persistence**: Use `--conversation-store <file>` to save your chat history and resume it later.
+- **Safety**: The `--read-only` flag is available to hide file-writing tools while keeping search and read capabilities. The helper subagent inherits this restriction.
+
+- **Subagent Control**: You can customize the `helper` subagent via `--helper-model`, `--helper-openai`, etc.
+
+### Agent Example Session
+```sh
+$ llmkit agent --openai http://localhost:9931/v1 --conversation-store project.jsonl
+> what is the weather in Tokyo, and how does it compare to London?
+Thinking...
+Call tool web_search(keywords="weather in Tokyo")
+Call tool web_search(keywords="weather in London")
+Thinking...
+Tokyo is currently sunny at 22°C, while London is overcast at 14°C. Tokyo is significantly warmer.
+```
+
+## MCP-REPL (`mcp-repl`)
+
+A diagnostic tool to interact directly with any MCP server:
+
+- Test tool definitions and responses without invoking an LLM.
+- Supports multiple transports: `--stdio <command>`, `--http <url>`, and `--sse <url>`.
+- Useful for verifying new MCP servers or debugging tool-call logic.
+
+### MCP-REPL Example Session
+```sh
+$ llmkit mcp-repl --stdio "npx -y @modelcontextprotocol/server-weather"
+Tools available:
+get_forecast(string location): Get weather forecast for a location
+- string location: The city or region to check
+
+> get_forecast("Tokyo")
+Current weather in Tokyo: Sunny, 22°C.
+[14:20:05]0.456s
+
+> quit
+```
+
+## Interactive Chat (`repl`)
+
+A live chat interface for LLM interaction:
+
+- **Thinking**: See reasoning steps and tool calls as they happen in real-time.
+- **Navigation**: Use `/help`, `/models`, `/thinking`, and `/new` for session control.
+- **Files and Images**: Start words with `@` to autocomplete paths. Use `/image <path>` to attach pictures, or start with `--vision` to allow the model to load images itself via tools.
+- **Extensibility**: Attach user-defined tools by specifying an MCP proxy configuration via `--mcp-proxy <config.jsonl>`.
+
+## One-off Calls (`call`)
+
+Designed for automation and simple queries:
+
+- Takes a single prompt and returns a single answer.
+- Supports piping: use `--prompt -` to read input from stdin:
+  `ANSWER=$(llmkit call --openai "$API_BASE" --prompt - < input.txt)`
+
+## Runner (`runner`)
+
+Used for integration with external applications:
+
+- Reads JSONL conversation records from stdin and writes them to stdout.
+- Supports `--vision` to enable image loading in automated streams.
+
+## Other Features
+
+- **Conversation Processing**: Use `prettyprint` for human-reading and `compaction` to strip technical details from logs.
+- **LLM Proxying**: The `proxy` command lets you forward traffic to an LLM while monitoring the stream in your terminal.
+- **MCP Infrastructure**: `mcp-proxy` allows curating and re-describing multiple upstream MCP servers into a single interface. The `agent-as-tool` command allows exposing a recorded conversation as an MCP tool for other servers.
+
+## Command Line Flags
+
+### Connection and Model Configuration
 Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and the API base URL.
 
-- `<api_base>`: The endpoint base URL (for example, `http://localhost:9931/v1`).
+- `<api_base>`: The endpoint base URL (e.g., `http://localhost:9931/v1`).
 - `--key <token>`: API key.
 - `--model <name>`: Model name.
 - `--max-tokens <n>`: Limit output tokens.
-- `--reasoning-effort <value>`: Control reasoning depth (for example, `high`, `medium`, `low`).
+- `--reasoning-effort <value>`: Control reasoning depth (`high`, `medium`, `low`).
 - `--system-prompt <text>`: Set the system instructions.
+- `--header <name>=<value>`: Custom HTTP header.
+
+### Session and Agent Options
 - `--prompt <text|->`: (Call only) The prompt to send.
-- `--header <name>=<value>`: Custom HTTP header.
-- `--mcp-proxy <config.jsonl>`: Attach an MCP proxy configuration.
-- `--terminal-tool <server.tool>`: Mark a tool as the final output.
-- `--image <path>`: Attach an image file (png, jpeg, gif, webp, max 5 MiB) to the prompt. Repeatable.
-- `--image-url <url>`: Attach an image by http(s) url. Repeatable.
-- `--vision`: Offer the model a `load_image(path)` tool that attaches an image to the conversation (repl, agent, call, runner: `llmkit runner --vision`, agent-as-tool).
-- `--verbose`, `--conversation-store <file>`, `--no-helper`: Agent-specific options for logging, persistence, and subagent control.
-- `--no-deepwiki`: Disable the bundled DeepWiki MCP server.
-- `--read-only`: (Agent only) Hide the file-writing built-in tools.
-- `--brave-key <token>`: (Agent only) Search through the Brave Search API instead of duckduckgo (the built-in `web_search` tool; also a `llmkit builtin-mcp` flag).
-- `--plugin '<command>'`: (repl, agent) Attach a stdio json-rpc conversation plugin - repeatable, evaluation in flag order. `--plugin-timeout <sec>` and `--plugin-timeout-default allow|deny` tune failure handling. See [docs/plugins.md](docs/plugins.md).
+- `--conversation-store <file>`: Save/resume conversation history.
+- `--instructions '<text>'`: Append instructions to the agent's system prompt.
+- `--read-only`: (Agent only) Hide file-writing built-in tools.
+- `--no-helper`: Disable the helper subagent.
+- `--helper-model <name>`: Set model for the helper subagent.
+- `--helper-openai`, `--helper-openai-responses`, `--helper-anthropic`: Set protocol for the helper subagent.
+- `--helper-api-base <url>`: Set base URL for the helper subagent.
+- `--helper-key <token>`: Set API key for the helper subagent.
+- `--helper-reasoning-effort <value>`: Control reasoning depth for the helper subagent.
+- `--vision`: Enable the `load_image(path)` tool.
+- `--image <path>` / `--image-url <url>`: Attach images to the next prompt.
+- `--bell`: Ring terminal bell at turn end.
+- `--end-turn-command '<cmd>'`: Run shell command at turn end.
+- `--no-deepwiki`: Disable bundled DeepWiki MCP server.
+- `--brave-key <token>`: Use Brave Search instead of DuckDuckGo for web search.
+- `--plugin '<command>'`: Attach a stdio json-rpc conversation plugin. See [docs/plugins.md](docs/plugins.md).
+- `--plugin-timeout <sec>` / `--plugin-timeout-default allow|deny`: Tune plugin failure handling.
 
-### MCP-REPL Flags
-Requires one transport flag.
-
-- `--stdio <command>`: Run a command as the MCP server.
-- `--http <url>`: Use HTTP transport.
-- `--sse <url>`: Use SSE transport.
+### Transport and System Options
+- `--stdio <command>`: Run command as MCP server.
+- `--http <url>` / `--sse <url>`: Use HTTP/SSE transport.
 - `--protocol <revision>`: MCP version to use.
-- `--header <name>=<value>`: Custom HTTP header.
-
-### Proxy and Model Flags
 - `--listen <host:port>`: (Proxy only) Local endpoint. Default `127.0.0.1:8080`.
 - `--json`: (Models only) Output model list as JSON.
+- `--verbose`: Enable verbose logging.
 
 ## Building
 
-### Dependencies
-- Linux environment with C11 compiler.
-- cJSON (`libcjson-dev`).
-- libcurl (`libcurl4-openssl-dev`).
-- pthreads.
+Build from source using GNU Make:
 
 ```sh
 make          # Build binary
 make check    # Run self-check tests
+make check-vg # Run self-check tests and valgrind for mem leaks
+make fuzz     # fuzzer to spot bugs and crashes
 ```
 
-Windows builds are performed via msys2. Mac builds are performed via osxcross. See `tools/package.sh`.
+Dependencies: C11 compiler, `libcjson`, `libcurl`, `pthreads`. Windows builds use msys2, macOS builds use osxcross. See `tools/package.sh` for packaging details.
 
-### License
-Copyright (c) 2026 Daniele Guttuso
+## License
+Copyright (c) 2026 Daniele Guttoso
 Distributed under the European Union Public Licence v1.2 (EUPL-1.2), `SPDX-License-Identifier: EUPL-1.2`.
 The full license text is available at <https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12> and in the official translations published there.
 By EUPL sec.13, the work is also additionally distributable under later EUPL versions.
-Where the license so provides, it is also distributable under the GPL-2.0 / GPL-3.0 / LGPL / AGPL / MPL / CeCILL compatible-list licenses.
-
+Where the license so provides, it is also distributurable under the GPL-2.0 / GPL-3.0 / LGPL / AGP / MPL / CeCILL compatible-list licenses.
