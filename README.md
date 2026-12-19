@@ -156,8 +156,8 @@ make fuzz     # fuzzer to spot bugs and crashes
 Dependencies: C11 compiler, `libcjson`, `libcurl`, `pthreads`. Windows builds use msys2, macOS builds use osxcross. See `tools/package.sh` for packaging details.
 
 ## License
-Copyright (c) 2026 Daniele Guttoso
-Distributed under the European Union Public Licence v1.2 (EUPL-1.2), `SPDX-License-Identifier: EUPL-1.2`.
-The full license text is available at <https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12> and in the official translations published there.
-By EUPL sec.13, the work is also additionally distributable under later EUPL versions.
+Copyright (c) 2026 Daniele Guttuso.  
+Distributed under the European Union Public Licence v1.2 (EUPL-1.2), `SPDX-License-Identifier: EUPL-1.2`.  
+The full license text is available at <https://joinup.ec.europa.eu/collection/eupl/eupl-text-eupl-12> and in the official translations published there.  
+By EUPL sec.13, the work is also additionally distributable under later EUPL versions.  
 Where the license so provides, it is also distributurable under the GPL-2.0 / GPL-3.0 / LGPL / AGP / MPL / CeCILL compatible-list licenses.
