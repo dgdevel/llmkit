@@ -305,4 +305,4 @@ size_t stamp_now(char *dst, size_t cap) {
     struct tm *p = localtime(&t);
     if (!p) return 0;
     return strftime(dst, cap, "[%H:%M:%S] ", p);
-}
+    }

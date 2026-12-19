@@ -56,6 +56,8 @@ typedef struct repl_sink {
     double resp_s;   /* response generation, accumulated over all blocks */
     bool resp_done;  /* a response block completed this turn */
     double turn_s;   /* the turn's wall time, from the final record */
+    double t_session; /* the session's start: every status line's
+                         `[HH:MM:SS]` stamp counts from here */
     /* the turn's tokens as the endpoint reported them: each model round
        re-sends the whole conversation, so the reading that matches the
        endpoint's own log is the LAST round's - input is the conversation's
@@ -69,12 +71,19 @@ typedef struct repl_sink {
        last-round reading sits above) */
     double h_tok_in;  /* helper input tokens */
     double h_tok_out; /* helper output tokens */
+    double h_dur;     /* helper invoke seconds, summed across the turn */
+    double h_t0;      /* the open helper invoke's request moment */
+    char h_id[128];   /* and its request id, for the pairing */
     bool h_have_usage; /* a tool_response of this turn carried usage */
     /* the agent's quiet display: thinking text suppressed to one
-       `thinking...` line per turn (--verbose renders it whole) */
+        `thinking` line per turn (--verbose renders it whole) */
     bool quiet_think; /* armed at startup, never reset */
     bool think_shown; /* this turn's line drew already */
     bool think_done;  /* this turn's thinking blocks all closed */
+    bool turn_had_tool; /* a tool_request landed this turn: the model
+                           re-engages after it, the token reading line
+                           precedes the response */
+    bool tok_line_done; /* this turn's standalone reading line drew */
     /* the live file preview: one streaming file_create call at a time.
        the wires feed the raw argument bytes (engine_tool_preview); the
        jstream decodes the `content` field as it parses and the decoded
@@ -141,11 +150,17 @@ static void timing_reset(repl_sink_t *s) {
     s->resp_s = 0;
     s->turn_s = 0;
     s->resp_done = false;
+    s->think_shown = false; /* the quiet line draws once per turn */
+    s->turn_had_tool = false;
+    s->tok_line_done = false;
     s->tok_in = 0;
     s->tok_out = 0;
     s->have_usage = false;
     s->h_tok_in = 0;
     s->h_tok_out = 0;
+    s->h_dur = 0;
+    s->h_t0 = 0;
+    s->h_id[0] = '\0';
     s->h_have_usage = false;
     s->think_done = false;
 }
@@ -361,48 +376,67 @@ static void repl_tool_preview(void *ctx, const char *tool, const char *id,
 }
 
 
-/* the turn's stats line, drawn at every request's end whatever the
-   termination: response completed, interrupted, fatal, max rounds. The
-   spans shown are whatever accumulated - partial or zero on an end that
-   never completed a response block. The turn's wall time falls back to
-   the sink's own clock when the engine never stamped a final record.
-   The exit code shows when the end was not EXIT_OK */
+/* the session's elapsed clock as a `[HH:MM:SS] ` stamp */
+static void repl_elapsed_stamp(repl_sink_t *s, char *dst, size_t cap) {
+    double secs = mono_now() - s->t_session;
+    if (secs < 0) secs = 0;
+    int isec = (int)(secs + 0.5), h = isec / 3600, m = (isec / 60) % 60;
+    isec %= 60;
+    snprintf(dst, cap, "[%02d:%02d:%02d] ", h, m, isec);
+}
+
+/* the status-line stamp of the live sink's traffic lines: the session's
+   elapsed clock since its start (`[00:00:02] `, the doc sketch's shape)
+   and the last reading of the turn's tokens - `[00:00:02] [1234 tk] `.
+   the token bracket shows only when the endpoint reported usage: no
+   `[0 tk]` placeholder */
+static void repl_line_stamp(void *ctx, char *dst, size_t cap) {
+    repl_sink_t *s = ctx;
+    repl_elapsed_stamp(s, dst, cap);
+    size_t n = strlen(dst);
+    if (s->have_usage && n < cap)
+        snprintf(dst + n, cap - n, "[%d tk] ",
+                 (int)(s->tok_in + s->tok_out));
+}
+
+/* the turn's end line, drawn at every request's end whatever the
+   termination, the doc's shape: `[00:00:06] [10123 tk] response
+   provided in 0m06s` - the session's elapsed clock, the last reading of
+   the turn's tokens (the endpoint's own numbers), the turn's own span
+   since the enter key in human minutes. No usage, no token bracket. An
+   end that was not a completed response shows its exit code instead */
 static void render_stats_exit(repl_sink_t *s, int rc) {
     char ts[32] = "", tok[96] = "", line[320];
-    stamp_now(ts, sizeof ts);
+    repl_elapsed_stamp(s, ts, sizeof ts);
     if (s->have_usage)
-        snprintf(tok, sizeof tok,
-                 " | input %.0f tok | output %.0f tok | total %.0f tok",
-                 s->tok_in, s->tok_out, s->tok_in + s->tok_out);
+        snprintf(tok, sizeof tok, "[%d tk] ", (int)(s->tok_in + s->tok_out));
     double turn = s->turn_s > 0 ? s->turn_s : mono_now() - s->t_turn;
+    int m = (int)(turn + 0.5) / 60, sec = (int)(turn + 0.5) - m * 60;
     int n;
     if (rc == EXIT_OK)
         n = snprintf(line, sizeof line,
-                     "%sfirst token %.2fs | thinking %.2fs | response %.2fs"
-                     "%s | turn %.2fs\n",
-                     ts, s->t_first ? s->t_first - s->t_turn : 0.0,
-                     s->think_s, s->resp_s, tok, turn);
+                     "%s%sresponse provided in %dm%02ds\n",
+                     ts, tok, m, sec);
     else
         n = snprintf(line, sizeof line,
-                     "%sfirst token %.2fs | thinking %.2fs | response %.2fs"
-                     "%s | turn %.2fs | ended %d\n",
-                     ts, s->t_first ? s->t_first - s->t_turn : 0.0,
-                     s->think_s, s->resp_s, tok, turn, rc);
+                     "%s%sturn ended %d\n", ts, tok, rc);
     if (n <= 0) return;
     dspy_ensure_nl(&s->d);
     dspy_write(&s->d, line,
                (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n);
     /* the helper subagent's own spend, when any helper invoke reported
-       it this turn: summed, unlike the session's last-round reading */
+       it this turn: summed, unlike the session's last-round reading.
+       the span is the helper's own - the request-to-reply time the sink
+       measured - not the turn's */
     if (s->h_have_usage) {
+        double hd = s->h_dur;
+        int hm = (int)(hd + 0.5) / 60, hs = (int)(hd + 0.5) - hm * 60;
         n = snprintf(line, sizeof line,
-                     "%shelper: input %.0f tok | output %.0f tok"
-                     " | total %.0f tok\n",
-                     ts, s->h_tok_in, s->h_tok_out,
-                     s->h_tok_in + s->h_tok_out);
-        if (n <= 0) return;
-        dspy_write(&s->d, line,
-                   (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n);
+                     "%s[%d tk] helper invocation replied in %dm%02ds\n",
+                     ts, (int)(s->h_tok_in + s->h_tok_out), hm, hs);
+                     if (n > 0)
+            dspy_write(&s->d, line,
+                       (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n);
     }
 }
 
@@ -423,7 +457,10 @@ static void repl_sink_fn(void *ctx, cJSON *rec) {
         if (!s->think_shown && (!partial || (tx && *tx))) {
             s->think_shown = true;
             s->d.sep_pending = true;
-            dspy_styled(&s->d, s->d.st->italic, "thinking...");
+            char ts[32];
+            repl_line_stamp(s, ts, sizeof ts);
+            dspy_styled(&s->d, s->d.st->italic, ts);
+            dspy_styled(&s->d, s->d.st->italic, "thinking");
             dspy_ensure_nl(&s->d);
             s->d.cur = -1;
         }
@@ -444,6 +481,24 @@ static void repl_sink_fn(void *ctx, cJSON *rec) {
         if (tx && *tx && s->d.cur != k) {
             s->d.sep_pending = true;
             s->d.cur = k;
+            /* the model re-engages after the tools: the reading known
+               now stands as its own line ahead of the response (the
+               doc sketch's standalone `[00:00:05] [5678 tk]`) */
+            if (k == R_RESPONSE && s->turn_had_tool && !s->tok_line_done) {
+                char ts[32], line[64];
+                s->tok_line_done = true;
+                if (s->have_usage) {
+                    repl_line_stamp(s, ts, sizeof ts);
+                    /* drop the stamp's trailing space: the line ends
+                       at the token bracket */
+                    size_t tl = strlen(ts);
+                    if (tl && ts[tl - 1] == ' ') ts[tl - 1] = '\0';
+                    snprintf(line, sizeof line, "%s\n", ts);
+                    dspy_sep_flush(&s->d);
+                    dspy_write_str(&s->d, line);
+                    s->d.sep_pending = true; /* the response still opens */
+                }
+            }
         }
         if (tx && *tx) { /* a token landed: open its generation segment */
             double now = mono_now();
@@ -480,11 +535,24 @@ static void repl_sink_fn(void *ctx, cJSON *rec) {
         }
     } else if (k == R_TOOL_REQUEST) {
         /* a tool call completed: the streaming preview's frame closes
-           here - the request line below is the storage moment */
+            here - the request line below is the storage moment */
         preview_close(s);
         preview_edit_close(s); /* the file_edit split, same moment */
+        s->turn_had_tool = true;
+        /* the helper invoke opens: its reply closes the span the
+           summary line reports (tools run one at a time) */
+        if (rec_str(rec, "tool") && !strcmp(rec_str(rec, "tool"), "helper")) {
+            s->h_t0 = mono_now();
+            snprintf(s->h_id, sizeof s->h_id, "%s",
+                     rec_str(rec, "id") ? rec_str(rec, "id") : "");
+        }
         dspy_tool_request(&s->d, rec);
     } else if (k == R_TOOL_RESPONSE) {
+        const char *rid = rec_str(rec, "id");
+        if (s->h_t0 > 0 && rid && !strcmp(rid, s->h_id)) {
+            s->h_dur += mono_now() - s->h_t0;
+            s->h_t0 = 0;
+        }
         dspy_brief_count(&s->d, rec);
         dspy_tool_response(&s->d, rec);
     } else if (k == R_ERROR) {
@@ -492,11 +560,15 @@ static void repl_sink_fn(void *ctx, cJSON *rec) {
     }
     /* everything else - start markers above all - renders nothing */
     cJSON_Delete(rec);
-}
+    }
 
-/* the user block in non-tty mode: no editor echoed it, the loop renders it */
+/* the user block in non-tty mode: no editor echoed it, the loop renders
+   it - the ruleless shape: a blank line opens the block */
 static void render_user_block(repl_sink_t *s, const char *text) {
-    dspy_rule(&s->d, '='); /* heavy rule opens each user block */
+    if (s->d.wrote) {
+        dspy_ensure_nl(&s->d);
+        dspy_write_str(&s->d, "\n");
+    }
     dspy_styled(&s->d, s->d.st->bold, text);
     dspy_ensure_nl(&s->d);
 }
@@ -2267,6 +2339,9 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
     sink.d.out = out;
     sink.d.st = &st;
     sink.d.cur = -1;
+    sink.d.line_stamp = repl_line_stamp;
+    sink.d.line_stamp_ctx = &sink;
+    sink.t_session = mono_now(); /* the elapsed stamps' zero */
     /* agent's brief tool traffic: the listed tools collapse to one
        summary line each unless --verbose kept the full replies; the
        bundled server's prefix never shows - its tools flatten to bare
@@ -2408,6 +2483,28 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
        clean transcript; an empty banner.txt bundles as "" and shows
        nothing */
     if (tty && *banner_txt) dspy_write_str(&sink.d, banner_txt);
+    if (tty) {
+        /* the session's opening line, the doc sketch: what the cwd is,
+           ahead of every block (the agent's headstart listing, a store
+           replay, the first prompt) */
+        char ts[32] = "", cwd[4096] = "", line[4256];
+        repl_elapsed_stamp(&sink, ts, sizeof ts);
+        char *cwdh = NULL;
+        if (path_getcwd(&cwdh) == 0 && cwdh) {
+            snprintf(cwd, sizeof cwd, "%s", cwdh);
+            free(cwdh);
+        } else {
+            snprintf(cwd, sizeof cwd, "?");
+        }
+        int n = snprintf(line, sizeof line,
+                         "%sstart of conversation, current working directory "
+                         "provided: %s\n",
+                         ts, cwd);
+        if (n > 0)
+            dspy_write(&sink.d, line,
+                       (size_t)n >= sizeof line ? sizeof line - 1
+                                                : (size_t)n);
+    }
     if (o->headstart) {
         /* the agent's head start: the working directory's listing as
            the session's first extra system block, ahead of AGENTS.md -
@@ -2583,11 +2680,11 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
             goto handled;
         }
         if (tty) {
-            if (need_rule) dspy_rule(&sink.d, '=');
+            if (need_rule) dspy_ensure_nl(&sink.d);
             r = editor_line(&ed); /* prompt, echo and the closing newline
-                                     are the editor's (linenoise) */
+                                 are the editor's (linenoise) */
             dspy_write_str(&sink.d, st.reset); /* the bold user block closed */
-        } else {
+            } else {
             r = plain_line(&pr, &line);
         }
     handled:

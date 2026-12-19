@@ -68,11 +68,13 @@ void dspy_rule(dspy_t *s, char glyph) {
     dspy_write(s, line, (size_t)w + 1);
 }
 
-/* the block's light rule, drawn lazily: a block whose text stays empty
-   renders nothing, separator included (requirements sec.12) */
+/* the block's light separator, drawn lazily: a block whose text stays
+   empty renders nothing, separator included (requirements sec.12).
+   the ruleless shape: one blank line between blocks, no glyph line */
 void dspy_sep_flush(dspy_t *s) {
     if (!s->sep_pending) return;
-    dspy_rule(s, '-');
+    dspy_ensure_nl(s);
+    dspy_write_str(s, "\n");
     s->sep_pending = false;
 }
 
@@ -140,7 +142,6 @@ typedef struct dspy_brief_q {
     char *tool;
     char *id; /* the request's id: responses pair by it, never by order
                  alone - a round can mix brief and full-render calls */
-    double t; /* its request stamp (mono_now) */
     size_t bytes, lines;
     buf_t line; /* the held request line: prints with the summary so a
                    batch reads call-then-answer, not all calls stacked
@@ -194,6 +195,20 @@ static bool dspy_trim_match(const char *tool) {
     return false;
 }
 
+/* the status-line prefix of a tool traffic line: the configured
+   stamp (the live sink's elapsed span + cumulative tokens, or a
+   replay's wall clock), then the caller's text */
+static void dspy_line_stamp(dspy_t *s, buf_t *b) {
+    char pre[96];
+    if (s->line_stamp) {
+        s->line_stamp(s->line_stamp_ctx, pre, sizeof pre);
+        buf_append_str(b, pre);
+        return;
+    }
+    stamp_now(pre, sizeof pre);
+    buf_append_str(b, pre);
+}
+
 /* the tool traffic arms both record dispatchers share: the tool name
    with its arguments tree, and the response text, bold */
 void dspy_tool_request(dspy_t *s, const cJSON *rec) {
@@ -220,6 +235,8 @@ void dspy_tool_request(dspy_t *s, const cJSON *rec) {
     }
     buf_t line;
     buf_init(&line);
+    dspy_line_stamp(s, &line);
+    buf_append_str(&line, "tool call request ");
     if (tool) buf_append_str(&line, tool);
     const cJSON *args = cJSON_GetObjectItemCaseSensitive(rec, "arguments");
     if (cJSON_IsObject(args)) {
@@ -242,7 +259,6 @@ void dspy_tool_request(dspy_t *s, const cJSON *rec) {
         if (b) {
             b->tool = strdup(tool);
             b->id = id ? strdup(id) : NULL;
-            b->t = mono_now();
             b->line = line; /* ownership moves into the queue entry */
             b->next = NULL;
             if (s->brief_tail) s->brief_tail->next = b;
@@ -259,6 +275,20 @@ void dspy_tool_request(dspy_t *s, const cJSON *rec) {
     buf_free(&line);
 }
 
+/* a stamped prefix without its trailing "[N tk] " bracket: the helper's
+   complete line reports the helper's own total, the stamp's reading
+   (the session's) must not stand next to it */
+static void stamp_bare(char *dst, size_t cap, const char *stamp) {
+    snprintf(dst, cap, "%s", stamp);
+    size_t n = strlen(dst);
+    /* back over " tk] " then the digits then "[" */
+    if (n >= 5 && !strcmp(dst + n - 5, " tk] ")) {
+        size_t i = n - 5;
+        while (i > 0 && dst[i - 1] >= '0' && dst[i - 1] <= '9') i--;
+        if (i > 0 && dst[i - 1] == '[') dst[i - 1] = '\0';
+    }
+}
+
 void dspy_tool_response(dspy_t *s, const cJSON *rec) {
     /* the paired entry is this response's call: responses carry the
        request id, the pair holds by it (the engine answers the requests
@@ -269,16 +299,39 @@ void dspy_tool_response(dspy_t *s, const cJSON *rec) {
     while (b && id && b->id && strcmp(b->id, id)) b = b->next;
     if (b) { /* the brief summary: held request line, then one line,
                 no reply text */
-        char ts[32] = "", line[96];
-        double secs = mono_now() - b->t;
-        if (secs < 0) secs = 0;
-        stamp_now(ts, sizeof ts);
+        char ts[32] = "", line[128];
+        if (s->line_stamp)
+            s->line_stamp(s->line_stamp_ctx, ts, sizeof ts);
+        else
+            stamp_now(ts, sizeof ts);
+        /* the stamp's token bracket reads the session's own usage: the
+           helper's complete line carries the helper's total instead */
+        int n;
+        if (b->tool && !strcmp(b->tool, "helper")) {
+            const cJSON *u =
+                cJSON_GetObjectItemCaseSensitive(rec, "usage");
+            if (cJSON_IsObject(u)) {
+                char bare[32];
+                stamp_bare(bare, sizeof bare, ts);
+                n = snprintf(line, sizeof line,
+                             "%shelper invocation complete, total [%d tk]\n",
+                             bare,
+                             (int)(rec_num(u, "input_tokens", 0.0) +
+                                   rec_num(u, "output_tokens", 0.0)));
+            } else {
+                char bare[32];
+                stamp_bare(bare, sizeof bare, ts);
+                n = snprintf(line, sizeof line,
+                             "%shelper invocation complete\n", bare);
+            }
+        } else {
+            n = snprintf(line, sizeof line,
+                         "%stool call output given, feeding to the model\n",
+                         ts);
+        }
         dspy_sep_flush(s); /* the held line's separator, drawn now */
         dspy_styled(s, s->st->bold, b->line.data ? b->line.data : "");
         dspy_ensure_nl(s);
-        int n = snprintf(line, sizeof line,
-                         "%stool replied in %.2f s, %zu lines, %zu bytes\n",
-                         ts, secs, b->lines, b->bytes);
         if (n > 0)
             dspy_write(s, line,
                        (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n);
@@ -377,16 +430,25 @@ void dspy_brief_strip(dspy_t *s, const char *prefix) {
 
 /* the turn-closing usage line - the file's counterpart of the repl's
    timing line, stamped like one: the token totals of the turn as its
-   final response record reports them. No usage on the closing record
-   (a turn that ended any other way) renders nothing, timing's rule */
+   final response record reports them, in the summary shape
+   `[HH:MM:SS] [1234 tk] response provided in 0m06s` (the span from
+   the record's duration_s; the replay's stamp is the wall clock - the
+   records carry no session start). No usage on the closing record (a
+   turn that ended any other way) renders nothing, timing's rule */
 static void render_usage(dspy_t *s, const cJSON *rec) {
     const cJSON *u = cJSON_GetObjectItemCaseSensitive(rec, "usage");
     if (!cJSON_IsObject(u)) return;
     char ts[32] = "", line[128];
+    double dur = rec_num(rec, "duration_s", 0.0);
+    if (dur < 0) dur = 0;
+    int isec = (int)(dur + 0.5), m = isec / 60;
+    isec -= m * 60;
     stamp_now(ts, sizeof ts);
-    int n = snprintf(line, sizeof line, "%sinput %.0f tok | output %.0f tok\n",
-                     ts, rec_num(u, "input_tokens", 0.0),
-                     rec_num(u, "output_tokens", 0.0));
+    int n = snprintf(line, sizeof line,
+                     "%s[%d tk] response provided in %dm%02ds\n", ts,
+                     (int)(rec_num(u, "input_tokens", 0.0) +
+                           rec_num(u, "output_tokens", 0.0)),
+                     m, isec);
     if (n <= 0) return;
     dspy_ensure_nl(s);
     dspy_write(s, line, (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n);
@@ -411,7 +473,10 @@ void dspy_content_text(const cJSON *rec, buf_t *out) {
    text blocks joined with \n - what the repl's non-tty loop renders for
    a submitted line */
 static void render_user_record(dspy_t *s, const cJSON *rec) {
-    dspy_rule(s, '='); /* heavy rule opens each user block */
+    /* ruleless shape: the user block separates like any other - the
+       replay opens with a blank line, not the old heavy rule */
+    dspy_ensure_nl(s);
+    if (s->wrote) dspy_write_str(s, "\n");
     s->cur = -1;
     buf_t text;
     buf_init(&text);

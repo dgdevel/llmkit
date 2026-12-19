@@ -1143,7 +1143,7 @@ typedef struct repl_opts {
     bool full_tools;            /* tool replies render whole; default off =
                                    listed tools show one summary line
                                    (agent's --verbose sets it) */
-    bool quiet_think;           /* thinking collapses to one `thinking...`
+    bool quiet_think;           /* thinking collapses to one `thinking`
                                    line per turn; the agent's default,
                                    --verbose renders it whole */
     bool trim_args;             /* the trim list's tools (DSPY_TRIM_TOOLS)
@@ -1331,6 +1331,13 @@ typedef struct dspy {
                          their string arguments elided: first and last
                          ten characters around [...] when longer than
                          twenty (agent display) */
+    /* the status-line stamp of the traffic lines (tool request, brief
+       summary, the thinking line): fills "[00:00:02] [123 tk] " into
+       the buffer - the live sink's session-elapsed clock + the turn's
+       last reading (the token bracket only when usage was reported);
+       NULL = the wall-clock stamp of a replay (stamp_now) */
+    void (*line_stamp)(void *ctx, char *dst, size_t cap);
+    void *line_stamp_ctx;
     /* brief tool mode (llmkit agent): the collapsed tools' name list
        (NULL = none), and the in-flight brief replies - a queue, one
        entry per unanswered request: entries pair with responses by the

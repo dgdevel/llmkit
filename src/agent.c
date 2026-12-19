@@ -6,6 +6,10 @@
 #include <string.h>
 #include <unistd.h>
 
+/* the session's start: the mirror's `[HH:MM:SS]` stamps count from
+   here (process start - one agent-as-tool process is one session) */
+static double g_t0;
+
 /* captured record sink */
 typedef struct cap_rec {
     cJSON *tree;
@@ -18,6 +22,8 @@ typedef struct agent_sink {
                          traffic; the quiet default draws one thinking
                          line, trimmed arguments, one reply summary */
     bool think_shown; /* quiet: the invoke's one thinking line drew */
+    double t0;        /* the invoke's submit moment: the elapsed spans
+                         of the mirror's status lines count from here */
 } agent_sink_t;
 
 /* the live mirror's line writer: one (helper) line per text line,
@@ -29,7 +35,7 @@ static void helper_print_lines(const char *prefix, const char *text) {
     for (;;) {
         const char *nl = strchr(p, '\n');
         size_t n = nl ? (size_t)(nl - p) : strlen(p);
-        fputs("(helper) ", stderr);
+        fputs("[helper] ", stderr);
         if (prefix && *prefix) fputs(prefix, stderr);
         fwrite(p, 1, n, stderr);
         fputc('\n', stderr);
@@ -37,6 +43,17 @@ static void helper_print_lines(const char *prefix, const char *text) {
         p = nl + 1;
     }
     fflush(stderr);
+}
+
+/* the mirror's line stamp: the session-elapsed clock in the doc
+   sketch's `[00:00:02] ` shape - `[HH:MM:SS] ` counted from the
+   process start */
+static void helper_stamp(char *dst, size_t cap) {
+    double secs = mono_now() - g_t0;
+    if (secs < 0) secs = 0;
+    int isec = (int)(secs + 0.5), h = isec / 3600, m = (isec / 60) % 60;
+    isec %= 60;
+    snprintf(dst, cap, "[%02d:%02d:%02d] ", h, m, isec);
 }
 
 static void agent_sink_fn(void *ctx, cJSON *rec) {
@@ -49,19 +66,21 @@ static void agent_sink_fn(void *ctx, cJSON *rec) {
     /* the same record prints live too: the helper's whole conversation
        as it happens, capture for the reply unchanged. the quiet default
        (no verbose in the seed) mirrors the session's own display: one
-       `thinking...` line per invoke, trimmed tool arguments, one reply
-       summary line - the responses and errors render whole either way */
+       `thinking` line per invoke, trimmed tool arguments, one reply
+       summary line - the errors render whole either way */
     int k = rec_classify(rec);
     const char *text = rec_str(rec, "text");
     if (k == R_RESPONSE) {
-        helper_print_lines(NULL, text);
+        if (s->verbose) helper_print_lines(NULL, text);
     } else if (k == R_THINKING) {
         if (s->verbose) {
             helper_print_lines("thinking ", text);
         } else if (!s->think_shown &&
                    (!rec_bool(rec, "partial", false) || (text && *text))) {
             s->think_shown = true;
-            fputs("(helper) thinking...\n", stderr);
+            char ts[20];
+            helper_stamp(ts, sizeof ts);
+            fprintf(stderr, "[helper] %sthinking\n", ts);
             fflush(stderr);
         }
     } else if (k == R_TOOL_REQUEST) {
@@ -73,7 +92,19 @@ static void agent_sink_fn(void *ctx, cJSON *rec) {
         if (cJSON_IsObject(args))
             s->verbose ? buf_append_tree(&a, args)
                        : buf_append_tree_trim(&a, args);
-        fputs("(helper) -> ", stderr);
+        char ts[20] = "";
+        helper_stamp(ts, sizeof ts);
+        const cJSON *u =
+            cJSON_GetObjectItemCaseSensitive(rec, "usage");
+        /* usage rides the round's LAST request record (the wires' rule):
+           present, the reading brackets into the line; absent, no `[0 tk]` */
+        int tk = cJSON_IsObject(u) ? (int)(rec_num(u, "input_tokens", 0.0) +
+                                          rec_num(u, "output_tokens", 0.0))
+                                   : -1;
+        if (tk >= 0)
+            fprintf(stderr, "[helper] %s[%d tk] tool call request ", ts, tk);
+        else
+            fprintf(stderr, "[helper] %stool call request ", ts);
         if (tool) fputs(tool, stderr);
         if (a.len) {
             fputc(' ', stderr);
@@ -82,28 +113,28 @@ static void agent_sink_fn(void *ctx, cJSON *rec) {
         fputc('\n', stderr);
         fflush(stderr);
         buf_free(&a);
-    } else if (k == R_TOOL_RESPONSE) {
+        } else if (k == R_TOOL_RESPONSE) {
         if (s->verbose) {
-            helper_print_lines("<- ", text);
+            helper_print_lines("output given, feeding to the model ", text);
         } else {
             /* one summary line: the reply's shape, not its body (the
                invoke's own response at the end renders whole) */
-            size_t n = text ? strlen(text) : 0, lines = 0;
-            for (const char *p = text; p && *p; p++)
-                if (*p == '\n') lines++;
-            if (n && text[n - 1] != '\n') lines++;
-            fprintf(stderr, "(helper) <- tool replied, %zu lines, %zu bytes\n",
-                    lines, n);
+            char ts[20] = "";
+            helper_stamp(ts, sizeof ts);
+            fprintf(stderr,
+                    "[helper] %stool call output given, feeding to the "
+                    "model\n",
+                    ts);
             fflush(stderr);
-        }
-    } else if (k == R_ERROR) {
-        const char *code = rec_str(rec, "code");
-        const char *msg = rec_str(rec, "message");
-        fprintf(stderr, "(helper) ! %s: %s\n", code ? code : "error",
+            }
+            } else if (k == R_ERROR) {
+            const char *code = rec_str(rec, "code");
+            const char *msg = rec_str(rec, "message");
+            fprintf(stderr, "[helper] ! %s: %s\n", code ? code : "error",
                 msg ? msg : "");
-        fflush(stderr);
-    }
-}
+            fflush(stderr);
+            }
+            }
 
 static void agent_sink_reset(agent_sink_t *s) {
     while (s->head) {
@@ -300,6 +331,7 @@ static void invoke_run(agent_state_t *a, const char *input,
     engine_t *e = a->eng;
     agent_sink_t sink = { 0 };
     sink.verbose = a->verbose;
+    sink.t0 = mono_now();
     e->emit = agent_sink_fn;
     e->emit_ctx = &sink;
 
@@ -331,6 +363,14 @@ static void invoke_run(agent_state_t *a, const char *input,
     }
     tlist_ingest(&e->tr, urec);
     cJSON_Delete(urec);
+    {
+        /* the invoke's own opening line, the doc sketch: the prompt is
+           in, the subagent starts */
+        char ts[20] = "";
+        helper_stamp(ts, sizeof ts);
+        fprintf(stderr, "[helper] %sfeeding prompt\n", ts);
+        fflush(stderr);
+        }
 
     free(e->terminal_id); /* per invoke: no stale id from a previous run */
     e->terminal_id = NULL;
@@ -395,6 +435,26 @@ static void invoke_run(agent_state_t *a, const char *input,
     out->tok_in = out_in;
     out->tok_out = out_out;
     out->have_usage = out_have;
+    {
+        /* the invoke's closing line, the doc sketch: the subagent's
+           reply is in, its last-round token reading and the elapsed
+           span since its submit */
+        char ts[20] = "", dur[16];
+        helper_stamp(ts, sizeof ts);
+        double secs = out_dur > 0 ? out_dur : mono_now() - sink.t0;
+        if (secs < 0) secs = 0;
+        int isec = (int)(secs + 0.5), im = isec / 60;
+        isec -= im * 60;
+        snprintf(dur, sizeof dur, "%dm%02ds", im, isec);
+        if (out_have)
+            fprintf(stderr,
+                    "[helper] %s[%d tk] helper invocation replied in %s\n",
+                    ts, (int)(out_in + out_out), dur);
+        else
+            fprintf(stderr,
+                    "[helper] %shelper invocation replied in %s\n", ts, dur);
+        fflush(stderr);
+    }
     bool term_answer = rc == EXIT_TERMINAL_TOOL && tresp_text != NULL;
     if (term_answer && tresp_is_error) {
         /* failed terminal tool: failed call carrying the message */
@@ -498,7 +558,11 @@ static int agent_handle(void *ctx, const char *method, cJSON *params,
             return 1;
         }
         invoke_reset_transcript(a);
-        helper_print_lines("> ", input);
+        fputs("\n> ", stderr); /* the prompt echoed: the caller's user
+                                  block, ruleless opener like the session's */
+        fputs(input ? input : "", stderr);
+        fputc('\n', stderr);
+        fflush(stderr);
         invoke_out_t out;
         invoke_run(a, input, &out);
         cJSON *res = cJSON_CreateObject();
@@ -553,6 +617,7 @@ static int agent_handle(void *ctx, const char *method, cJSON *params,
 
 int cmd_agent(int argc, char **argv) {
     signals_init();
+    g_t0 = mono_now();
     /* --vision: the engine-owned load_image tool rides the listing; the
        one positional argument is the seed path. --plugin/--plugin-timeout/
        --plugin-timeout-default: the session's plugins, forwarded by the

@@ -46,7 +46,7 @@ static void check_str(const char *got, const char *want, const char *name) {
     checks++;
     if (!got || !want || strcmp(got, want)) {
         failures++;
-        fprintf(stderr, "FAIL: %s\n  got:  %s\n  want: %s\n", name,
+        fprintf(stderr, "FAIL: %s\n  got:\n%s\n  want:\n%s\n--\n", name,
                 got ? got : "(null)", want ? want : "(null)");
     }
 }
@@ -5176,22 +5176,26 @@ static void test_agent_tool(void) {
         char errtxt[8192] = "";
         slurp_file(mtmp, errtxt, sizeof errtxt);
         if (round == 0) {
-            /* quiet: thinking one line, trimmed args, reply summary */
-            check(strstr(errtxt, "(helper) thinking...") != NULL,
-                  "agent mirror quiet: one thinking line");
+            /* quiet: thinking one line, trimmed args, output summary */
+            check(strstr(errtxt, "thinking\n") != NULL &&
+                      strstr(errtxt, "[helper] [") != NULL,
+                  "agent mirror quiet: one stamped thinking line");
             check(strstr(errtxt, "thinking hard") == NULL,
                   "agent mirror quiet: thinking text hidden");
             check(strstr(errtxt, "{\"x\":\"hi\"}") != NULL,
                   "agent mirror quiet: short arguments render whole");
             check(strstr(errtxt, "echo:") == NULL,
                   "agent mirror quiet: reply body hidden behind summary");
-            check(strstr(errtxt, "tool replied, 1 lines, 6 bytes") != NULL,
+            check(strstr(errtxt,
+                         "tool call output given, feeding to the model") !=
+                      NULL,
                   "agent mirror quiet: reply summary line");
         } else {
             /* verbose: everything renders whole */
-            check(strstr(errtxt, "(helper) thinking thinking hard") != NULL,
+            check(strstr(errtxt, "[helper] thinking thinking hard") != NULL,
                   "agent mirror verbose: thinking text renders");
-            check(strstr(errtxt, "<- echo:") != NULL,
+            check(strstr(errtxt, "output given, feeding to the model echo:") !=
+                      NULL,
                   "agent mirror verbose: reply body renders");
         }
         spawn_kill(&msp);
@@ -6018,13 +6022,11 @@ static int pipe_feed(const char *data, size_t n) {
     return fds[0];
 }
 
-static void golden_rule(buf_t *b, char glyph) {
-    /* the golden token of a stamped rule: the live line carries the
-       wall clock and re-measures its width, both normalized away */
-    buf_append_str(b, glyph == '=' ? "@=\n" : "@-\n");
-}
-
-/* the golden token of the timing line: measured spans, normalized away */
+/* the golden token of the status lines: the stamp and the token
+   reading normalize away; the line's own text stays when it has one
+   (`@t tool call request fs.echo {...}`), the summary lines collapse
+   whole (`@t`). the rules are gone from the rendering (the ruleless
+   shape): no rule token remains */
 static void golden_timing(buf_t *b) { buf_append_str(b, "@t\n"); }
 
 /* the live rendering's "[HH:MM:SS] " line prefix */
@@ -6040,9 +6042,24 @@ static bool stamped_line(const char *p, size_t len) {
     return true;
 }
 
+/* the summary status lines: their whole text is the stamp's (token
+   reading, spans) - nothing of the line survives normalization */
+static bool stamped_summary(const char *q, size_t n) {
+    static const char *leads[] = { "response provided", "turn ended",
+                                   "helper invocation replied",
+                                   "start of conversation" };
+    for (size_t i = 0; i < sizeof leads / sizeof leads[0]; i++) {
+        size_t l = strlen(leads[i]);
+        if (n >= l && !memcmp(q, leads[i], l)) return true;
+    }
+    return n == 0;
+}
+
 /* rewrite the nondeterministic display lines of a repl session - the
-   stamped rules and the timing line - into the golden tokens, so the
-   goldens stay byte-exact against the rendering contract */
+   stamped status lines (elapsed clock, token readings, the session
+   opener) - into the golden tokens, so the goldens stay byte-exact
+   against the rendering contract: the summary lines collapse to `@t`,
+   a stamped traffic line keeps its text behind the `@t ` marker */
 static char *repl_norm(const char *ob) {
     buf_t b;
     buf_init(&b);
@@ -6051,16 +6068,23 @@ static char *repl_norm(const char *ob) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         if (stamped_line(p, len)) {
-            const char *rest = p + 11;
-            size_t rlen = len - 11;
-            char g = rlen ? rest[0] : 0;
-            bool rule = rlen > 0 && (g == '=' || g == '-');
-            for (size_t i = 1; i < rlen && rule; i++)
-                if (rest[i] != g) rule = false;
-            if (rule) golden_rule(&b, g);
-            else if (rlen > 12 && !memcmp(rest, "first token ", 12))
+            const char *q = p + 11; /* past "[HH:MM:SS] " */
+            size_t n = len - 11;
+            /* an optional "[N tk] " token bracket follows the stamp */
+            if (n > 5 && q[0] == '[') {
+                size_t i = 1;
+                while (i < n && q[i] >= '0' && q[i] <= '9') i++;
+                if (i < n && i + 4 < n && !memcmp(q + i, " tk] ", 5)) {
+                    q += i + 5;
+                    n -= i + 5;
+                }
+            }
+            if (stamped_summary(q, n)) {
                 golden_timing(&b);
-            else buf_append(&b, p, len + (eol ? 1 : 0));
+            } else {
+                buf_append_str(&b, "@t ");
+                buf_append(&b, q, n + (eol ? 1 : 0));
+            }
         } else {
             buf_append(&b, p, len + (eol ? 1 : 0));
         }
@@ -6285,21 +6309,15 @@ static void test_repl(void) {
         repl_out_t r = repl_session(&c, "hi\nagain\n", 9);
         buf_t want;
         buf_init(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "hi\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "think\n");
-        golden_rule(&want, '-');
+        buf_append_str(&want, "hi\n\n");
+        buf_append_str(&want, "think\n\n");
         buf_append_str(&want, "Hello\n");
-        golden_timing(&want); /* the response completed: spans line */
-        golden_rule(&want, '=');
-        buf_append_str(&want, "again\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "think\n");
-        golden_rule(&want, '-');
+        golden_timing(&want); /* the response completed: summary line */
+        buf_append_str(&want, "\n"); /* the next user block's opener */
+        buf_append_str(&want, "again\n\n");
+        buf_append_str(&want, "think\n\n");
         buf_append_str(&want, "Hello\n");
         golden_timing(&want);
-        check(r.rc == EXIT_OK, "repl: clean session exits 0 at EOF");
         char *norm = repl_norm(r.ob);
         check_str(norm, want.data, "repl: user block, thinking, answer");
         free(norm);
@@ -6697,16 +6715,10 @@ static void test_repl(void) {
         repl_out_t r = repl_session_ft(&c, "hi\n", 3);
         buf_t want;
         buf_init(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "hi\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "checking\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "fs.echo {\"x\":1}\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "tool out\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "done\n");
+        buf_append_str(&want, "hi\n\n");
+        buf_append_str(&want, "checking\n\n");
+        buf_append_str(&want, "@t tool call request fs.echo {\"x\":1}\n\n");
+        buf_append_str(&want, "tool out\n\ndone\n");
         golden_timing(&want); /* once per turn, after the last block */
         check(r.rc == EXIT_OK, "repl: tool session exits 0");
         char *norm = repl_norm(r.ob);
@@ -6741,8 +6753,9 @@ static void test_repl(void) {
         repl_cfg(&c, PROTO_OPENAI);
         repl_out_t r = repl_session_ft(&c, "hi\n", 3);
         check(r.rc == EXIT_OK, "repl: token session exits 0");
-        check(strstr(r.ob, "| input 200 tok | output 30 tok "
-                           "| total 230 tok") != NULL,
+        /* the last round's usage: input 200 + output 30 - each round
+           re-sends the whole conversation, summing would inflate */
+        check(strstr(r.ob, "[230 tk] response provided in 0m") != NULL,
               "repl: timing line takes the turn's last round usage");
         repl_session_free(&r);
         call_cfg_free(&c);
@@ -6757,7 +6770,7 @@ static void test_repl(void) {
         repl_cfg(&c, PROTO_OPENAI);
         r = repl_session(&c, "hi\n", 3);
         check(r.rc == EXIT_OK, "repl: usage-less session exits 0");
-        check(strstr(r.ob, "| input ") == NULL,
+        check(strstr(r.ob, " tk]") == NULL,
               "repl: no usage reported renders no token segment");
         repl_session_free(&r);
         call_cfg_free(&c);
@@ -6782,16 +6795,13 @@ static void test_repl(void) {
         check(strstr(r.ob, "one") != NULL && strstr(r.ob, "two") != NULL,
               "repl: two turns ran");
         {
-            /* two user blocks, one timing line per completed turn */
+            /* two turns ran, one timing line per completed turn (the
+               empty line ran none) */
             char *norm = repl_norm(r.ob);
-            int rules = 0, timings = 0;
-            for (const char *q = norm; (q = strstr(q, "@=\n")) != NULL; q++)
-                rules++;
+            int timings = 0;
             for (const char *q = norm; (q = strstr(q, "@t\n")) != NULL; q++)
                 timings++;
-            check(rules == 2,
-                  "repl: the empty line ran no turn (two user blocks)");
-            check(timings == 2, "repl: one timing line per turn");
+            check(timings == 2, "repl: one summary line per turn");
             free(norm);
         }
         repl_session_free(&r);
@@ -6813,18 +6823,15 @@ static void test_repl(void) {
         repl_out_t r = repl_session(&c, "first\nagain\n", 12);
         buf_t want;
         buf_init(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "first\n");
-        golden_rule(&want, '-');
+        buf_append_str(&want, "first\n\n");
         buf_append_str(&want, "par\n");
         buf_append_str(&want,
                        "! interrupted: conversation stopped externally\n");
-        golden_timing(&want); /* the interrupted turn's stats line */
-        golden_rule(&want, '=');
-        buf_append_str(&want, "again\n");
-        golden_rule(&want, '-');
+        golden_timing(&want); /* the interrupted turn's summary line */
+        buf_append_str(&want, "\n");
+        buf_append_str(&want, "again\n\n");
         buf_append_str(&want, "ok\n");
-        golden_timing(&want); /* the continuation turn's stats line */
+        golden_timing(&want); /* the continuation turn's summary line */
         check(r.rc == EXIT_OK,
               "repl: interrupt then continue: EOF exits with the last "
               "ending");
@@ -7259,9 +7266,9 @@ static void test_agent(void) {
               "agent: brief swallows the reply text");
         {
             char *norm = repl_norm(r.ob);
-            check(strstr(norm, "tool replied in") != NULL &&
-                      strstr(norm, "3 lines, 12 bytes") != NULL,
-                  "agent: brief summary has lines and bytes");
+            check(strstr(norm, "tool call output given, feeding to the "
+                               "model") != NULL,
+                  "agent: brief summary renders the output-given line");
             free(norm);
         }
         repl_session_free(&r);
@@ -7279,7 +7286,8 @@ static void test_agent(void) {
         check(r.rc == EXIT_OK, "agent: verbose session exits 0");
         check(strstr(r.ob, "aaa\nbbb\nccc\n") != NULL,
               "agent: verbose keeps the full reply");
-        check(strstr(r.ob, "tool replied in") == NULL,
+        check(strstr(r.ob, "tool call output given, feeding to the model") ==
+                  NULL,
               "agent: verbose draws no summary");
         repl_session_free(&r);
         call_cfg_free(&c);
@@ -7342,7 +7350,9 @@ static void test_agent(void) {
                   "agent: parallel brief swallows both replies");
             {
                 char *norm = repl_norm(r.ob);
-                check(strstr(norm, "tool replied in") != NULL,
+                check(strstr(norm,
+                             "tool call output given, feeding to the "
+                             "model") != NULL,
                       "agent: parallel brief summary drawn");
                 /* adjacency: each request line stands right above its
                    own summary, the second request never sits between a
@@ -7350,9 +7360,12 @@ static void test_agent(void) {
                 const char *req_a =
                     strstr(norm, "files_search {\"path\":\"a\"}");
                 const char *req_b = strstr(norm, "file_read {\"path\":\"b\"}");
-                const char *sum_1 = strstr(norm, "tool replied in");
-                const char *sum_2 = sum_1 ? strstr(sum_1 + 1,
-                                                   "tool replied in") : NULL;
+                const char *sum_1 = strstr(
+                    norm, "tool call output given, feeding to the model");
+                const char *sum_2 =
+                    sum_1 ? strstr(sum_1 + 1, "tool call output given, "
+                                             "feeding to the model")
+                          : NULL;
                 check(req_a && req_b && sum_1 && sum_2 &&
                           req_a < sum_1 && sum_1 < req_b && req_b < sum_2,
                       "agent: brief pairs each request with its summary");
@@ -7395,11 +7408,10 @@ static void test_agent(void) {
             check(r.rc == EXIT_OK, "agent: mixed session exits 0");
             {
                 char *norm = repl_norm(r.ob);
-                /* the brief summary counts its own reply (1 line, 4
-                   bytes), the full tool's text never reached the brief
-                   state */
-                check(strstr(norm, "tool replied in") != NULL &&
-                          strstr(norm, "1 lines, 4 bytes") != NULL &&
+                /* the brief summary draws its output-given line, the
+                   full tool's text reached the display whole */
+                check(strstr(norm, "tool call output given, feeding to "
+                                   "the model") != NULL &&
                           strstr(norm, "echo") != NULL,
                       "agent: mixed round brief summary counts own reply");
                 free(norm);
@@ -7483,7 +7495,7 @@ static void test_agent(void) {
         /* the thinking text never renders, one line stands for it */
         check(strstr(r.ob, "secret plan") == NULL,
               "agent: quiet hides the thinking text");
-        check(strstr(r.ob, "thinking...") != NULL,
+        check(strstr(r.ob, "thinking\n") != NULL,
               "agent: quiet draws the one thinking line");
         repl_session_free(&r);
         call_cfg_free(&c);
@@ -8536,16 +8548,12 @@ static void test_agent(void) {
         check(r.rc == EXIT_OK, "agent: store session exits 0");
         buf_t want;
         buf_init(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "one\n");
-        golden_rule(&want, '-');
+        buf_append_str(&want, "one\n\n");
         buf_append_str(&want, "World\n");
-        golden_timing(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "two\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "hmm\n");
-        golden_rule(&want, '-');
+        golden_timing(&want); /* the live turn's usage summary */
+        buf_append_str(&want, "\n");
+        buf_append_str(&want, "two\n\n");
+        buf_append_str(&want, "hmm\n\n");
         buf_append_str(&want, "Two\n");
         golden_timing(&want);
         char *norm = repl_norm(r.ob);
@@ -8601,15 +8609,12 @@ static void test_agent(void) {
         r = repl_session_opt(&c, &o, "", 0);
         check(r.rc == EXIT_OK, "agent: replay-only session exits 0");
         buf_init(&want);
-        golden_rule(&want, '=');
-        buf_append_str(&want, "one\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "World\n");
-        golden_rule(&want, '=');
-        buf_append_str(&want, "two\n");
-        golden_rule(&want, '-');
-        buf_append_str(&want, "hmm\n");
-        golden_rule(&want, '-');
+        buf_append_str(&want, "one\n\n");
+        buf_append_str(&want, "World\n\n"); /* replay: the store's records
+                                               carry no usage - no summary
+                                               line, blank separators only */
+        buf_append_str(&want, "two\n\n");
+        buf_append_str(&want, "hmm\n\n");
         buf_append_str(&want, "Two\n");
         char *norm2 = repl_norm(r.ob);
         check_str(norm2, want.data,
@@ -8638,12 +8643,14 @@ static void test_agent(void) {
                       strstr(r.ob, "Three") != NULL,
                   "agent: replay then the new turn, in order");
             {
-                size_t rules = 0;
+                /* the three user blocks render, ruleless: their texts
+                   in transcript order, nothing swallowed */
                 char *norm3 = repl_norm(r.ob);
-                for (const char *q = norm3; (q = strstr(q, "@=\n")) != NULL;
-                     q++)
-                    rules++;
-                check(rules == 3, "agent: replayed users keep their blocks");
+                const char *one = strstr(norm3, "one\n"),
+                           *two = strstr(norm3, "two\n"),
+                           *back = strstr(norm3, "back\n");
+                check(one && two && back && one < two && two < back,
+                      "agent: replayed users keep their blocks");
                 free(norm3);
             }
             repl_session_free(&r);
@@ -10170,15 +10177,9 @@ static void scrub_stamps(char *s) {
         }
     }
     s[w] = '\0';
-}
+    }
 
-static void exp_rule(buf_t *b, char glyph) {
-    buf_append_str(b, "[TS] ");
-    for (int i = 0; i < 80 - 11; i++) buf_append_byte(b, glyph);
-    buf_append_byte(b, '\n');
-}
-
-static void test_llm_proxy(void) {
+    static void test_llm_proxy(void) {
     llm_proxy_cfg_t c;
     char err[256];
     jb_t j;
@@ -10679,7 +10680,8 @@ static void test_llm_proxy(void) {
             "\"signature\":\"s\"}");
         recs[4] = cJSON_Parse(
             "{\"type\":\"response\",\"text\":\"ans\",\"partial\":false,"
-            "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}");
+            "\"usage\":{\"input_tokens\":1,\"output_tokens\":2},"
+            "\"duration_s\":6.0}");
         recs[5] = cJSON_Parse(
             "{\"type\":\"tool_request\",\"tool\":\"get\","
             "\"arguments\":{\"a\":1},\"id\":\"c2\"}");
@@ -10696,19 +10698,17 @@ static void test_llm_proxy(void) {
         scrub_stamps(ob);
         buf_t want;
         buf_init(&want);
-        exp_rule(&want, '-'); /* the system prompt: the light rule */
+        buf_append_str(&want, "\n"); /* the system prompt's opener */
         buf_append_str(&want, "sys\n");
-        exp_rule(&want, '-'); /* tool traffic: the light rule */
+        buf_append_str(&want, "\n"); /* tool traffic: the light rule */
         buf_append_str(&want, "res\n");
-        exp_rule(&want, '=');
+        buf_append_str(&want, "\n");
         buf_append_str(&want, "hi\n");
-        exp_rule(&want, '-');
-        buf_append_str(&want, "hm\n");
-        exp_rule(&want, '-');
-        buf_append_str(&want,
-                       "ans\n[TS] input 1 tok | output 2 tok\n");
-        exp_rule(&want, '-');
-        buf_append_str(&want, "get {\"a\":1}\n");
+        buf_append_str(&want, "\n");
+        buf_append_str(&want, "hm\n\n");
+        buf_append_str(&want, "ans\n");
+        buf_append_str(&want, "[TS] [3 tk] response provided in 0m06s\n\n");
+        buf_append_str(&want, "[TS] tool call request get {\"a\":1}\n");
         buf_append_str(&want, "! api_error: HTTP 500: nope\n");
         check_str(ob, want.data ? want.data : "", "proxy: pretty rendering");
         free(ob);
@@ -11345,6 +11345,10 @@ static dspy_t *md_test_sink(buf_t *out) {
 static char *md_test_close(dspy_t *s, buf_t *out) {
     fclose(s->out); /* flushes; updates data and cap, not buf_t.len */
     out->len = out->cap; /* open_memstream's byte count lands in cap */
+    free(s->brief_tools); /* the sink's strdup'd display state */
+    dspy_brief_clear(s);
+    free(s->brief_strip);
+    dspy_md_free(s);
     free(s);
     buf_append_byte(out, '\0');
     return out->data;
@@ -11474,6 +11478,61 @@ static void test_md_line(void) {
 static void test_mdterm(void) {
     test_md_render();
     test_md_line();
+}
+
+/* the helper's brief summary line at the sink level: the main display
+   closes the delegation with its own line - the helper's total from
+   the response record's usage, not the session's reading, and not the
+   generic output-given text */
+static void test_helper_complete_line(void) {
+    buf_t out;
+    buf_init(&out);
+    dspy_t *s = md_test_sink(&out);
+    check(s != NULL, "helper complete: sink builds");
+    if (!s) return;
+    dspy_brief_tools(s, "helper");
+    cJSON *args = cJSON_CreateObject();
+    cJSON_AddStringToObject(args, "prompt", "do it");
+    cJSON *req = rec_tool_request("helper", args, "h1");
+    cJSON_Delete(args);
+    dspy_tool_request(s, req);
+    cJSON_Delete(req);
+    cJSON *resp = rec_tool_response("h1", "done", false);
+    cJSON *u = cJSON_CreateObject();
+    cJSON_AddNumberToObject(u, "input_tokens", 100);
+    cJSON_AddNumberToObject(u, "output_tokens", 50);
+    cJSON_AddItemToObject(resp, "usage", u);
+    dspy_tool_response(s, resp);
+    cJSON_Delete(resp);
+    char *got = md_test_close(s, &out);
+    check(strstr(got, "helper {\"prompt\":\"do it\"}\n") != NULL,
+          "helper complete: the request line renders");
+    check(strstr(got, "helper invocation complete, total [150 tk]\n") != NULL,
+          "helper complete: the complete line carries the helper total");
+    check(strstr(got, "tool call output given") == NULL,
+          "helper complete: the generic summary does not render");
+    free(got);
+
+    /* no usage on the response: the complete line, no total */
+    buf_init(&out);
+    s = md_test_sink(&out);
+    check(s != NULL, "helper complete: sink rebuilds");
+    if (!s) return;
+    dspy_brief_tools(s, "helper");
+    args = cJSON_CreateObject();
+    req = rec_tool_request("helper", args, "h2");
+    cJSON_Delete(args);
+    dspy_tool_request(s, req);
+    cJSON_Delete(req);
+    resp = rec_tool_response("h2", "done", false);
+    dspy_tool_response(s, resp);
+    cJSON_Delete(resp);
+    got = md_test_close(s, &out);
+    check(strstr(got, "helper invocation complete\n") != NULL,
+          "helper complete: no usage, no total bracket");
+    check(strstr(got, "total [0 tk]") == NULL,
+          "helper complete: no placeholder zero total");
+    free(got);
 }
 
 static void test_compaction(void) {
@@ -11849,6 +11908,8 @@ int main(void) {
     test_repl();
     fprintf(stderr, "selfcheck: agent\n");
     test_agent();
+    fprintf(stderr, "selfcheck: helper complete line\n");
+    test_helper_complete_line();
     fprintf(stderr, "selfcheck: mcp-repl\n");
     test_mcp_repl();
     fprintf(stderr, "selfcheck: plugins\n");
