@@ -15,6 +15,7 @@ It supports cross-platform operation on **Linux**, **Windows**, and **macOS**. T
 | `repl` | Standard interactive chat interface |
 | `call` | One-shot prompt/response for scripts and simple questions |
 | `runner` | Automation tool that processes JSONL conversation streams |
+| `acp` | Agent Client Protocol server for editor integration (e.g., Zed) |
 | `agent-as-tool` | Wrap an existing conversation as an MCP tool |
 | `mcp-proxy` | Proxy and filter multiple upstream MCP servers. See [docs/mcp-proxy-config.md](docs/mcp-proxy-config.md) |
 | `builtin-mcp` | Start the built-in MCP tools server |
@@ -22,6 +23,7 @@ It supports cross-platform operation on **Linux**, **Windows**, and **macOS**. T
 | `compaction` | Compact JSONL conversation logs by removing redundant records |
 | `proxy` | HTTP LLM proxy that outputs conversation real-time to terminal |
 | `models` | List available models from a given endpoint |
+| `update` | Check GitHub for a newer release and install it |
 | `version` | Show current version |
 | `help` | Show usage information |
 
@@ -46,7 +48,7 @@ Thinking...
 Call tool web_search(keywords="weather in Tokyo")
 Call tool web_search(keywords="weather in London")
 Thinking...
-Tokyo is currently sunny at 22°C, while London is overcast at 14°C. Tokyo is significantly warmer.
+Tokyo is currently sunny at 22 degrees, while London is overcast at 14 degrees. Tokyo is significantly warmer.
 ```
 
 ## MCP-REPL (`mcp-repl`)
@@ -65,7 +67,7 @@ get_forecast(string location): Get weather forecast for a location
 - string location: The city or region to check
 
 > get_forecast("Tokyo")
-Current weather in Tokyo: Sunny, 22°C.
+Current weather in Tokyo: Sunny, 22 degrees Celsius.
 [14:20:05]0.456s
 
 > quit
@@ -104,7 +106,7 @@ Used for integration with external applications:
 ## Command Line Flags
 
 ### Connection and Model Configuration
-Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and the API base URL.
+Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and the API base URL, in that order: `<command> (--anthropic|--openai|--openai-responses) <api_base> [flags]`.
 
 - `<api_base>`: The endpoint base URL (e.g., `http://localhost:9931/v1`).
 - `--key <token>`: API key.
@@ -113,6 +115,8 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--reasoning-effort <value>`: Control reasoning depth (`high`, `medium`, `low`).
 - `--system-prompt <text>`: Set the system instructions.
 - `--header <name>=<value>`: Custom HTTP header.
+- `--mcp-proxy <config>`: Attach a user-defined MCP server via proxy config (repeatable). See [docs/mcp-proxy-config.md](docs/mcp-proxy-config.md).
+- `--terminal-tool <server.tool>`: (Call, repl, agent) Mark a tool of an attached MCP server as terminal: its response ends the conversation and is printed raw.
 
 ### Session and Agent Options
 - `--prompt <text|->`: (Call only) The prompt to send.
@@ -126,6 +130,7 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--helper-key <token>`: Set API key for the helper subagent.
 - `--helper-reasoning-effort <value>`: Control reasoning depth for the helper subagent.
 - `--vision`: Enable the `load_image(path)` tool.
+- `--max-tool-rounds <n>`: (Repl, agent) Cap the number of tool-call rounds per turn.
 - `--image <path>` / `--image-url <url>`: Attach images to the next prompt.
 - `--bell`: Ring terminal bell at turn end.
 - `--end-turn-command '<cmd>'`: Run shell command at turn end.
@@ -140,7 +145,17 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--protocol <revision>`: MCP version to use.
 - `--listen <host:port>`: (Proxy only) Local endpoint. Default `127.0.0.1:8080`.
 - `--json`: (Models only) Output model list as JSON.
-- `--verbose`: Enable verbose logging.
+- `--verbose`: (Agent only) Print helper subagent activity.
+- `--level <1|2|3>`: (Compaction only) Compaction depth: 1 replace tool responses, 2 drop tool records, 3 drop reasoning too.
+
+### Command-Specific Flags
+- `agent-as-tool`: `[--vision] [--skill-inject] [--plugin <command>]... <seed.jsonl>` `--skill-inject` lets the wrapped agent load skills as `<skill name="...">` blocks in its system prompt.
+- `builtin-mcp`: `[--read-only] [--cwd <path>] [--brave-key <token>]`.
+- `mcp-repl`: `(--stdio <command> | --http <url> | --sse <url>) [--protocol <revision>] [--header <name=value>]...`.
+- `proxy`: `[--key <token>] [--listen <host:port>]` after the protocol/base pair.
+- `models`: `[--openai|--openai-responses|--anthropic] [--key <key>] [--header <name=value>]... [--json] <api_base>`.
+- `acp`: `(--anthropic|--openai|--openai-responses) <api_base> [connection flags] [--bundle full|read-only] [--brave-key <token>]` serves the Agent Client Protocol on stdio (ndjson json-rpc) for editors like Zed; `--bundle` attaches the agent toolset (built-in MCP + DeepWiki) per session, read-only without the file-writing tools.
+- `update`: `[--yes]` skip the confirmation prompt.
 
 ## Building
 
