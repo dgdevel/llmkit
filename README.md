@@ -45,13 +45,41 @@ The `agent` command is an enhanced version of the chat designed for task complet
 ### Agent Example Session
 ```sh
 $ llmkit agent --openai http://localhost:9931/v1 --conversation-store project.jsonl
+[00:00:00] start of conversation, current working directory provided: /home/daniele/project
+[00:00:00] tool call request files_list {"path":".","regex":".*","show_hidden_files":true}
+
+Content of current working directory
+rw- 4.3Kb ./AGENTS.md
+rw- 11Kb ./README.md
+rw- 8.2Kb ./main.c
+
 > what is the weather in Tokyo, and how does it compare to London?
-Thinking...
-Call tool web_search(keywords="weather in Tokyo")
-Call tool web_search(keywords="weather in London")
-Thinking...
+
+[00:00:02] thinking
+
+[00:00:02] tool call request web_search {"keywords":"weather in Tokyo"}
+
+[00:00:02] [10579 tk] tool call request web_search {"keywords":"weather in London"}
+
+[00:00:02] tool call output given, feeding to the model
+
+[00:00:02] [10579 tk] tool call request helper {"prompt":"compare Tokyo and Lo[...]ondon weather"}
+
+> compare Tokyo and London weather
+[helper] [00:00:02] feeding prompt
+[helper] [00:00:02] thinking
+[helper] [00:00:02] tool call request web_search {"keywords":"weather in Rome"}
+[helper] [00:00:04] tool call output given, feeding to the model
+[helper] [00:00:04] [1290 tk] helper invocation replied in 0m02s
+[00:00:04] helper invocation complete, total [1290 tk]
+
+[00:00:04] [10579 tk]
+
 Tokyo is currently sunny at 22 degrees, while London is overcast at 14 degrees. Tokyo is significantly warmer.
+[00:00:06] [1290 tk] response provided in 0m06s
 ```
+
+Every status line opens with the session's elapsed clock `[HH:MM:SS]`. The `[N tk]` bracket carries the token reading of the turn's last model round (input + output, the endpoint's own numbers) and shows only when usage was reported. Tool traffic collapses to a `tool call request` line per call and one `tool call output given, feeding to the model` line per reply; the standalone `[HH:MM:SS] [N tk]` line marks the model re-engaging after a tool round. The `helper` subagent mirrors its own traffic as `[helper] ...` lines. `--verbose` renders tool replies and thinking whole.
 
 ### Agent Slash Commands
 
@@ -101,6 +129,28 @@ A live chat interface for LLM interaction:
 - **Navigation**: Use slash commands for session control, see [Agent Slash Commands](#agent-slash-commands).
 - **Files and Images**: Start words with `@` to autocomplete paths. Use `/image <path>` to attach pictures, or start with `--vision` to allow the model to load images itself via tools.
 - **Extensibility**: Attach user-defined tools by specifying an MCP proxy configuration via `--mcp-proxy <config.jsonl>`.
+
+### REPL Example Session
+
+```sh
+$ llmkit repl --openai http://localhost:9931/v1 --mcp-proxy calc.jsonl
+[00:00:00] start of conversation, current working directory provided: /home/daniele/project
+
+> how much is 2+2?
+
+Compute it with the calculator.
+
+[00:00:00] [1290 tk] tool call request calc.calculator {"expression":"2+2"}
+
+4
+
+[00:00:00] [1290 tk]
+
+2 + 2 = 4.
+[00:00:00] [1290 tk] response provided in 0m00s
+```
+
+Same display rules as the [agent](#ai-agent-agent): status lines open with the session's elapsed clock `[HH:MM:SS]`, the `[N tk]` bracket carries the last round's token reading when the endpoint reported usage, and every turn closes with a `response provided in XmYYs` line. Unlike the agent, the repl renders reasoning and tool replies whole by default.
 
 ## One-off Calls (`call`)
 
