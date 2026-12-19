@@ -29,6 +29,8 @@ It supports cross-platform operation on **Linux**, **Windows**, and **macOS**. T
 
 For prebuilt binaries for Linux (Debian, Fedora, Arch), Windows, and macOS, visit the [Releases section on GitHub](https://github.com/dgdevel/llmkit/releases).
 
+All commands share a common set of flags - connection, model, and transport options - with per-command specifics. See [Command Line Flags](#command-line-flags).
+
 ## AI Agent (`agent`)
 
 The `agent` command is an enhanced version of the chat designed for task completion:
@@ -50,6 +52,24 @@ Call tool web_search(keywords="weather in London")
 Thinking...
 Tokyo is currently sunny at 22 degrees, while London is overcast at 14 degrees. Tokyo is significantly warmer.
 ```
+
+### Agent Slash Commands
+
+Session control commands, entered at the prompt:
+
+| Command | Action | In `repl` |
+|---|---|---|
+| `/help` | List the session commands | Yes |
+| `/models` | Pick the model of the session | Yes |
+| `/thinking` | Pick the reasoning effort of the session | Yes |
+| `/helper-model` | Pick the model of the helper subagent | Yes |
+| `/helper-thinking` | Pick the reasoning effort of the helper | Yes |
+| `/cd` | Change the working directory | Yes |
+| `/new` | Start a fresh conversation | Yes |
+| `/compaction` | Shrink the conversation: drop tool results, tool calls, reasoning | Yes |
+| `/image` | Attach an image to the next message | Yes |
+
+All commands are shared with `repl`; the two `/helper-*` ones matter when a helper subagent is attached (the agent default).
 
 ## MCP-REPL (`mcp-repl`)
 
@@ -78,7 +98,7 @@ Current weather in Tokyo: Sunny, 22 degrees Celsius.
 A live chat interface for LLM interaction:
 
 - **Thinking**: See reasoning steps and tool calls as they happen in real-time.
-- **Navigation**: Use `/help`, `/models`, `/thinking`, and `/new` for session control.
+- **Navigation**: Use slash commands for session control, see [Agent Slash Commands](#agent-slash-commands).
 - **Files and Images**: Start words with `@` to autocomplete paths. Use `/image <path>` to attach pictures, or start with `--vision` to allow the model to load images itself via tools.
 - **Extensibility**: Attach user-defined tools by specifying an MCP proxy configuration via `--mcp-proxy <config.jsonl>`.
 
