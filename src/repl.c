@@ -900,12 +900,13 @@ static void helper_fail(engine_t *e, const char *what) {
 }
 
 int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
-                      const cJSON *base_tools, const char *exe_path,
-                      bool verbose, const char *plugin_cmds,
-                      double plugin_timeout, bool plugin_deny,
-                      engine_t *e, char *seed_path,
-                      size_t seed_sz, char *cfg_path, size_t cfg_sz,
-                      cJSON **srv_out, bool skill_inject) {
+                       const cJSON *base_tools, const char *exe_path,
+                       bool verbose, const char *plugin_cmds,
+                       double plugin_timeout, bool plugin_deny,
+                       engine_t *e, char *seed_path,
+                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
+                       cJSON **srv_out, bool skill_inject,
+                       long compaction_tokens, int compaction_level) {
     *srv_out = NULL;
     *seed_path = *cfg_path = '\0';
     FILE *seed = repl_mktemp(seed_path, seed_sz);
@@ -932,12 +933,28 @@ int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
     cJSON_Delete(llm);
     /* the session's --verbose: the helper's live mirror renders the
        whole thinking and tool traffic; absent (the quiet default) it
-       draws one thinking line, trimmed arguments, reply summaries */
-    if (verbose) {
-        cJSON *opts = cJSON_Parse(
+       draws one thinking line, trimmed arguments, reply summaries. the
+       compaction flags ride the same record: the helper's conversation
+       gets the automatic compaction too */
+    cJSON *hopts = NULL;
+    if (verbose)
+        hopts = cJSON_Parse(
             "{\"type\":\"options\",\"verbose\":true}");
-        write_jsonl_line(seed, opts);
-        cJSON_Delete(opts);
+    if (compaction_tokens > 0) {
+        if (!hopts) hopts = cJSON_Parse("{\"type\":\"options\"}");
+        if (hopts) {
+            cJSON_AddNumberToObject(hopts, "compaction_tokens",
+                                    compaction_tokens);
+            cJSON_AddNumberToObject(
+                hopts, "compaction_level",
+                compaction_level >= 1 && compaction_level <= 3
+                    ? compaction_level
+                    : 3);
+        }
+    }
+    if (hopts) {
+        write_jsonl_line(seed, hopts);
+        cJSON_Delete(hopts);
     }
     if (system_prompt && *system_prompt) {
         cJSON *sys = cJSON_CreateObject();
@@ -1598,14 +1615,16 @@ static int helper_rebuild(slash_state_t *sl, engine_t *e) {
     remove(sl->cfg_path);
     cJSON *helper_srv = NULL;
     int rc = repl_helper_build(&hc, prompt_system_prompts_helper,
-                               e->tools_cfg, sl->exe_path, sl->o->full_tools,
-                               sl->o->plugin_cmds, sl->o->plugin_timeout,
-                               sl->o->plugin_deny_default,
-                               e, (char *)sl->seed_path,
-                               strlen(sl->seed_path) + 1,
-                               (char *)sl->cfg_path,
-                               strlen(sl->cfg_path) + 1, &helper_srv,
-                               sl->o->skill_inject);
+                                e->tools_cfg, sl->exe_path, sl->o->full_tools,
+                                sl->o->plugin_cmds, sl->o->plugin_timeout,
+                                sl->o->plugin_deny_default,
+                                e, (char *)sl->seed_path,
+                                strlen(sl->seed_path) + 1,
+                                (char *)sl->cfg_path,
+                                strlen(sl->cfg_path) + 1, &helper_srv,
+                                sl->o->skill_inject,
+                                sl->o->compaction_tokens,
+                                sl->o->compaction_level);
     if (rc == EXIT_OK) {
         cJSON *tools = e->tools_cfg
                            ? cJSON_Duplicate(e->tools_cfg, 1)
@@ -2134,6 +2153,32 @@ static bool store_rewrite(engine_t *e, const char *path,
     (void)en;
     }
 
+    /* the engine's on_compacted callback (ctx = the store path): the
+    automatic compaction changed the transcript in place, the append-only
+    store rewrites whole or the next replay resurrects the dropped
+    records. the backup suffix names the trigger. a failed rewrite closes
+    the handle, marks the store failed (io_error exit) and draws the
+    line - the session continues on the in-memory transcript */
+    static void store_rewritten_by_compaction(void *ctx, engine_t *e) {
+    const char *path = ctx;
+    repl_sink_t *sink = e->emit_ctx;
+    if (!path || !*path) return;
+    if (!store_rewrite(e, path, ".pre-auto-compaction")) {
+        if (sink->store) {
+            fclose(sink->store);
+            sink->store = NULL;
+        }
+        sink->store_fail = true;
+        char emsg[300 + 64];
+        int en = snprintf(emsg, sizeof emsg,
+                          "cannot rewrite the conversation store '%s' "
+                          "after the automatic compaction",
+                          path);
+        if (en > 0)
+            dspy_error_line(&sink->d, NULL, emsg);
+    }
+    }
+
     /* `/compaction`: measure what each level would leave of the live
     transcript, let the user pick one, apply it in place. the store (when
     one runs) is rewritten whole - see store_rewrite. always
@@ -2515,6 +2560,18 @@ cJSON *repl_build_options(const repl_opts_t *o) {
        flag is absent or negative (the record's own floor is -1) */
     if (o && o->max_tool_rounds >= 0)
         cJSON_AddNumberToObject(t, "max_tool_rounds", o->max_tool_rounds);
+    /* --compaction-tokens: the automatic compaction arms when the flag
+       set a positive limit; the level lands with it (0 = the default 3,
+       spelled out so the helper seed carries the same meaning) */
+    if (o && o->compaction_tokens > 0) {
+        cJSON_AddNumberToObject(t, "compaction_tokens",
+                                o->compaction_tokens);
+        cJSON_AddNumberToObject(t, "compaction_level",
+                                o->compaction_level >= 1 &&
+                                        o->compaction_level <= 3
+                                    ? o->compaction_level
+                                    : 3);
+    }
     return t;
 }
 
@@ -2818,7 +2875,8 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
                                o->plugin_deny_default,
                                e, helper_seed, sizeof helper_seed,
                                helper_cfg, sizeof helper_cfg, &helper_srv,
-                               o->skill_inject);
+                               o->skill_inject, o->compaction_tokens,
+                               o->compaction_level);
         if (rc) goto done;
         cJSON *tools =
             e->tools_cfg
@@ -2861,7 +2919,14 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
            persists it and renders nothing for a system record */
         if (!system_seen && e->system)
             engine_emit_record(e, cJSON_Duplicate(e->system, 1));
-    }
+        /* the store mirrors the transcript: an automatic compaction
+           changes it in place, so the file rewrites whole here (the
+           same rewrite /compaction rides - append-only, the replay
+           would otherwise resurrect what the engine dropped). a failed
+           rewrite marks the store failed: the exit reports it */
+        e->on_compacted_ctx = (void *)o->store; /* read-only: the path */
+        e->on_compacted = store_rewritten_by_compaction;
+        }
     /* the conversation plugins: spawned and initialized before the first
        prompt. the engine owns the pointer from here (engine_free tears
        the children down with the session) */
@@ -3592,11 +3657,68 @@ int repl_rounds_extract(int argc, char **argv, long *rounds_out, char *err,
             *rounds_out = v;
             i++;
             continue;
-        }
-        argv[n++] = argv[i];
-    }
-    return n;
-}
+            }
+            argv[n++] = argv[i];
+            }
+            return n;
+            }
+
+            /* pull --compaction-tokens <n> and --compaction-level <1-3> out of the
+            repl/agent flag range, in place; -1 / 0 keep each unset (the engine's
+            defaults: off, level 3). returns the compacted count, or -1 with err
+            filled */
+            int repl_compaction_extract(int argc, char **argv, long *tokens_out,
+                            int *level_out, char *err, size_t errsz) {
+            int n = 0;
+            bool have_tokens = false, have_level = false;
+            *tokens_out = -1;
+            *level_out = 0;
+            for (int i = 0; i < argc; i++) {
+            if (!strcmp(argv[i], "--compaction-tokens") ||
+            !strcmp(argv[i], "--compaction-level")) {
+            bool is_tokens = !strcmp(argv[i], "--compaction-tokens");
+            bool *seen = is_tokens ? &have_tokens : &have_level;
+            const char *flag = argv[i];
+            if (*seen) {
+                snprintf(err, errsz, "%s given twice", flag);
+                return -1;
+            }
+            if (i + 1 >= argc) {
+                snprintf(err, errsz, "missing value for %s", flag);
+                return -1;
+            }
+            char *end = NULL;
+            long v = strtol(argv[i + 1], &end, 10);
+            if (!end || *end || v < 0) {
+                snprintf(err, errsz, "bad %s value '%s' (a non-negative "
+                                     "integer)",
+                         flag, argv[i + 1]);
+                return -1;
+            }
+            if (is_tokens) {
+                if (v == 0) {
+                    snprintf(err, errsz, "bad %s value '%s' (a positive "
+                                         "integer)",
+                             flag, argv[i + 1]);
+                    return -1;
+                }
+                *tokens_out = v;
+            } else {
+                if (v < 1 || v > 3) {
+                    snprintf(err, errsz, "bad %s value '%s' (1, 2 or 3)",
+                             flag, argv[i + 1]);
+                    return -1;
+                }
+                *level_out = (int)v;
+            }
+            *seen = true;
+            i++;
+            continue;
+            }
+            argv[n++] = argv[i];
+            }
+            return n;
+            }
 
 static void agent_usage(FILE *out) {
     fputs("usage: llmkit agent (--anthropic|--openai|--openai-responses) "
@@ -3621,6 +3743,7 @@ static void agent_usage(FILE *out) {
           "[--plugin <command>]... "
           "[--plugin-timeout <sec>]\n"
           "                [--max-tool-rounds <n>] "
+          "[--compaction-tokens <n> --compaction-level <1-3>] "
           "[--plugin-timeout-default allow|deny] "
           "[--end-turn-command <command>]\n",
           out);
@@ -3645,6 +3768,8 @@ int cmd_agent_repl(int argc, char **argv) {
     bool plugin_deny = true;
     bool bell = false;
     long max_rounds = -1;
+    long compaction_tokens = -1;
+    int compaction_level = 0;
     call_cfg_t c;
     int n = repl_store_extract(argc - 2, argv + 2, &store, err, sizeof err);
     if (n >= 0) {
@@ -3660,6 +3785,13 @@ int cmd_agent_repl(int argc, char **argv) {
             n = -1;
         else {
             n = q;
+        int cp = repl_compaction_extract(n, argv + 2, &compaction_tokens,
+                                         &compaction_level, err,
+                                         sizeof err);
+        if (cp < 0)
+            n = -1;
+        else {
+            n = cp;
             int g = repl_plugin_extract(n, argv + 2, &plugin_cmds,
                                     &plugin_timeout, &plugin_deny, err,
                                     sizeof err);
@@ -3769,7 +3901,13 @@ int cmd_agent_repl(int argc, char **argv) {
                                       .plugin_cmds = plugin_cmds,
                                       .plugin_timeout = plugin_timeout,
                                       .plugin_deny_default = plugin_deny,
-                                      .max_tool_rounds = max_rounds };
+                                      .max_tool_rounds = max_rounds,
+                                      /* the automatic compaction:
+                                         armed when the token limit is
+                                         positive, its level (0 = the
+                                         default 3) */
+                                      .compaction_tokens = compaction_tokens,
+                                      .compaction_level = compaction_level };
                     int rc = repl_run_ex(&c, &o, STDIN_FILENO, stdout, exe,
                                          NULL);
                     call_cfg_free(&c);
@@ -3777,6 +3915,7 @@ int cmd_agent_repl(int argc, char **argv) {
                     free(brave_key);
                     free(helper_key);
                     return rc;
+                    }
                     }
                     }
                     }

@@ -75,6 +75,8 @@ typedef struct engine engine_t;
 #define EC_IO_ERROR         "io_error"
 #define EC_INTERRUPTED      "interrupted"
 #define EC_PLUGIN_STOP      "plugin_stop"
+#define EC_COMPACTION       "compaction" /* non-fatal: the automatic
+                                            compaction's report line */
 
 int exit_code_of(const char *error_code);
 
@@ -597,6 +599,26 @@ struct engine {
     double llm_connect_timeout; /* 5 */
     double llm_read_timeout; /* 1200 */
     long max_tool_rounds;    /* -1 none */
+
+    /* automatic compaction: the token reading of each ended llm round
+       (its input_tokens, the conversation's size as the endpoint counts
+       it) is checked against compact_tokens; past the limit the engine
+       appends the bundled compaction ask as a user record, the turn that
+       answers it ends the handoff, tlist_compact runs at compact_level
+       and the bundled resume record restarts the work. 0 = off. */
+    long compact_tokens;     /* -1 off */
+    int compact_level;       /* 1-3, tlist_compact's levels; 3 default */
+    bool compact_armed;      /* the ask landed: the next turn that ends
+                                cleanly (final response or answered tool
+                                batch) is the handoff - the model may
+                                answer the ask with tool calls first */
+    unsigned long compactions; /* count of compactions this session */
+    /* fired after each automatic compaction, before the resume record:
+       the sinks whose files mirror the transcript rewrite them here (the
+       repl's store). NULL = none */
+    void (*on_compacted)(void *ctx, engine_t *e);
+    void *on_compacted_ctx; /* the store path rides here as (const char *)
+                               cast away - the callback reads only */
 
     /* input (runner mode) */
     queue_t *inq;
@@ -1205,8 +1227,13 @@ typedef struct repl_opts {
     const char *end_turn_command; /* shell command run when the llm ends
                                    a turn; NULL = none */
     long max_tool_rounds;     /* --max-tool-rounds: cap on the llm rounds
-                                  per turn; -1 = the engine's default
-                                  (unlimited) */
+                                   per turn; -1 = the engine's default
+                                   (unlimited) */
+    long compaction_tokens;   /* --compaction-tokens: automatic compaction
+                                  when a round's input tokens reach it;
+                                  -1 = off (the plain repl keeps it off) */
+    int compaction_level;     /* --compaction-level 1-3 of the automatic
+                                  compaction; 0 = the default (3) */
                                   bool skill_inject;        /* agent mode: a skills_read result is
                                   loaded into the system record as a
                                   <skill> block, the tool answers "skill
@@ -1295,6 +1322,12 @@ int repl_plugin_extract(int argc, char **argv, char **cmds_out,
  * count, or -1 with err filled */
 int repl_rounds_extract(int argc, char **argv, long *rounds_out, char *err,
                         size_t errsz);
+/* pull --compaction-tokens <n> and --compaction-level <1-3> out of the
+ * repl/agent flag range, in place; -1 / 0 keep each unset (the engine's
+ * defaults: off, level 3). returns the compacted count, or -1 with err
+ * filled */
+int repl_compaction_extract(int argc, char **argv, long *tokens_out,
+                            int *level_out, char *err, size_t errsz);
 /* build the helper's two config files (a jsonl seed for agent-as-tool,
    a jsonl mcp-proxy config renaming its `invoke` to `helper`) plus the
    helper server entry for the session's tools record; the seed carries
@@ -1304,13 +1337,14 @@ int repl_rounds_extract(int argc, char **argv, long *rounds_out, char *err,
    (seed_path/cfg_path filled, srv owned), else the exit code with the
    error rendered through e */
 int repl_helper_build(const call_cfg_t *c, const char *system_prompt,
-                      const cJSON *base_tools, const char *exe_path,
-                      bool verbose,
-                      const char *plugin_cmds /* joined '\x1f', NULL=none */,
-                      double plugin_timeout, bool plugin_deny,
-                      engine_t *e, char *seed_path,
-                      size_t seed_sz, char *cfg_path, size_t cfg_sz,
-                      cJSON **srv_out, bool skill_inject);
+                       const cJSON *base_tools, const char *exe_path,
+                       bool verbose,
+                       const char *plugin_cmds /* joined '\x1f', NULL=none */,
+                       double plugin_timeout, bool plugin_deny,
+                       engine_t *e, char *seed_path,
+                       size_t seed_sz, char *cfg_path, size_t cfg_sz,
+                       cJSON **srv_out, bool skill_inject,
+                       long compaction_tokens, int compaction_level);
 /* wipe the helper's temp files (safe when never built) */
 void repl_helper_cleanup(const char *seed_path, const char *cfg_path);
 /* build the deepwiki server's proxy config (a jsonl mcp-proxy file in a

@@ -195,6 +195,8 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--helper-reasoning-effort <value>`: Control reasoning depth for the helper subagent.
 - `--vision`: Enable the `load_image(path)` tool.
 - `--max-tool-rounds <n>`: (Repl, agent) Cap the number of tool-call rounds per turn.
+- `--compaction-tokens <n>`: (Agent only) Automatic compaction: when a model round's input tokens reach `n`, the agent stops, tells the user its todo list state and the resources needed to finish the current item, the conversation is compacted, then the work restarts from there. The helper subagent gets the same limit.
+- `--compaction-level <1-3>`: (Agent only) Compaction depth of the automatic compaction (same levels as `/compaction`). Default `3`.
 - `--image <path>` / `--image-url <url>`: Attach images to the next prompt.
 - `--bell`: Ring terminal bell at turn end.
 - `--end-turn-command '<cmd>'`: Run shell command at turn end.
@@ -211,6 +213,7 @@ Requires one protocol flag (`--anthropic`, `--openai`, `--openai-responses`) and
 - `--json`: (Models only) Output model list as JSON.
 - `--verbose`: (Agent only) Print helper subagent activity.
 - `--level <1|2|3>`: (Compaction only) Compaction depth: 1 replace tool responses, 2 drop tool records, 3 drop reasoning too.
+- `--compaction-tokens <n>` / `--compaction-level <1-3>`: (Agent only) Automatic compaction at a token budget, see Session and Agent Options.
 
 ### Command-Specific Flags
 - `agent-as-tool`: `[--vision] [--skill-inject] [--plugin <command>]... <seed.jsonl>` `--skill-inject` lets the wrapped agent load skills as `<skill name="...">` blocks in its system prompt.

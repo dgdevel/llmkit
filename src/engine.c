@@ -1,6 +1,7 @@
 /* engine.c - streaming block emitter, conversation engine, runner command
    (design sec.2, sec.3, sec.4, sec.8). */
 #include "llmkit.h"
+#include "prompts.gen.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -162,6 +163,8 @@ engine_t *engine_new(emit_fn emit, void *ctx) {
     e->llm_connect_timeout = 5;
     e->llm_read_timeout = 1200;
     e->max_tool_rounds = -1;
+    e->compact_tokens = -1;
+    e->compact_level = 3;
     return e;
 }
 
@@ -226,6 +229,8 @@ void engine_rebuild_options_cache(engine_t *e) {
     e->stream_interval = 1.0;
     e->llm_connect_timeout = 5;
     e->llm_read_timeout = 1200;
+    e->compact_tokens = -1;
+    e->compact_level = 3;
     if (!e->options) return;
     static const struct {
         const char *name;
@@ -238,6 +243,8 @@ void engine_rebuild_options_cache(engine_t *e) {
         { "llm_connect_timeout", offsetof(engine_t, llm_connect_timeout),
           false },
         { "llm_read_timeout", offsetof(engine_t, llm_read_timeout), false },
+        { "compaction_tokens", offsetof(engine_t, compact_tokens), true },
+        { "compaction_level", offsetof(engine_t, compact_level), true },
     };
     for (size_t i = 0; i < sizeof NUM_OPTS / sizeof NUM_OPTS[0]; i++) {
         const cJSON *f =
@@ -247,7 +254,9 @@ void engine_rebuild_options_cache(engine_t *e) {
         if (NUM_OPTS[i].is_long) *(long *)m = (long)f->valuedouble;
         else *(double *)m = f->valuedouble;
     }
-}
+    /* the level outside 1-3 (or absent) means the default */
+    if (e->compact_level < 1 || e->compact_level > 3) e->compact_level = 3;
+    }
 
 void engine_apply_config_record(engine_t *e, cJSON *tree) {
     switch (rec_classify(tree)) {
@@ -1122,6 +1131,72 @@ static void plugin_conversation_stop(engine_t *e, int rc) {
     plugins_notify(e->plugins, "llmkit/conversationStop", params);
 }
 
+/* ================= automatic compaction ================= */
+
+/* the token reading of the round that just ended: the wire's last usage
+   (input_tokens = the conversation's size as the endpoint counts it) */
+static double last_input_tokens(const wire_t *w) {
+    double vin = 0, vout = 0;
+    bool in = false, out = false;
+    if (!w || !w->usage || !w->usage(w, &vin, &vout, &in, &out)) return -1;
+    return in ? vin : -1;
+}
+
+/* one text-block user record through the transcript and the sink: the
+   compaction ask and the resume record ride this (a mid-conversation
+   message to the model - a system record would replace the whole
+   prompt, a user record is the channel steering uses too) */
+static void emit_user_text(engine_t *e, const char *text) {
+    cJSON *user = cJSON_CreateObject();
+    cJSON_AddStringToObject(user, "type", "user");
+    cJSON *content = cJSON_AddArrayToObject(user, "content");
+    cJSON *blk = cJSON_CreateObject();
+    cJSON_AddStringToObject(blk, "type", "text");
+    cJSON_AddStringToObject(blk, "text", text);
+    cJSON_AddItemToArray(content, blk);
+    engine_emit_record(e, user);
+}
+
+/* the compaction itself: the transcript compacts in place, the llm mark
+   recounts as the survivors of the records it covered, both wires
+   rebuild their serialized history (cfg_epoch), the sink's file mirror
+   rewrites through the callback */
+static void compaction_apply(engine_t *e) {
+    int level = e->compact_level;
+    size_t mark_old = e->llm_mark, mark_new = 0;
+    for (size_t i = 0; i < mark_old && i < e->tr.n; i++)
+        if (!trec_drops(e->tr.v[i], level)) mark_new++;
+    size_t before, after;
+    size_t removed = tlist_compact(&e->tr, level, &before, &after);
+    e->llm_mark = mark_new;
+    e->cfg_epoch++;
+    e->compactions++;
+    e->compact_armed = false;
+    char msg[160];
+    snprintf(msg, sizeof msg,
+             "automatic compaction: level %d, %zu records removed, "
+             "%zu -> %zu bytes",
+             level, removed, before, after);
+    engine_emit_error(e, EC_COMPACTION, msg, false);
+    if (e->on_compacted) e->on_compacted(e->on_compacted_ctx, e);
+}
+
+/* the post-round check: the limit is armed, the reading is known and
+   over it, and the conversation carries something worth compacting (a
+   tool round already landed - nothing to shrink on a fresh chat) */
+static bool compaction_due(const engine_t *e) {
+    if (e->compact_tokens <= 0 || e->compact_armed) return false;
+    bool any_tool = false;
+    for (size_t i = 0; i < e->tr.n; i++)
+        if (e->tr.v[i]->kind == T_TREQ || e->tr.v[i]->kind == T_TRESP) {
+            any_tool = true;
+            break;
+        }
+    if (!any_tool) return false;
+    double tin = last_input_tokens(e->wire);
+    return tin >= 0 && tin >= (double)e->compact_tokens;
+}
+
 static int engine_run_inner(engine_t *e);
 
 int engine_run(engine_t *e) {
@@ -1270,6 +1345,17 @@ static int engine_run_inner(engine_t *e) {
                     return rc;
                 }
             }
+            /* the handoff: the ask landed and the model's tool calls it
+               may have made first are answered - this completed batch
+               closes the turn that ends it. the compaction runs now, the
+               resume record restarts the work on the next round */
+            if (e->compact_armed && e->compact_tokens > 0) {
+                compaction_apply(e);
+                emit_user_text(e, prompt_compaction_resume);
+            } else if (compaction_due(e)) {
+                emit_user_text(e, prompt_compaction_ask);
+                e->compact_armed = true;
+            }
             continue; /* next turn */
         }
 
@@ -1293,6 +1379,18 @@ static int engine_run_inner(engine_t *e) {
             }
             continue;
         }
+        /* the handoff closed by a final response: the summary stands as
+           the turn's answer, the compaction runs now and the resume
+           record restarts the work (the conversation goes on: the turn
+           does not end here). the stop flag outranks it - a Ctrl-C during
+           the summary ends the turn with the compaction still pending */
+        if (e->compact_armed && e->compact_tokens > 0 && !g_stop_flag &&
+            !e->npending) {
+            engine_emit_record(e, out.final_rec);
+            compaction_apply(e);
+            emit_user_text(e, prompt_compaction_resume);
+            continue;
+        }
         if (e->npending) {
             /* drop rule: records that never received a flush (stdin open) */
             report_dropped(e, e->npending);
@@ -1300,11 +1398,19 @@ static int engine_run_inner(engine_t *e) {
             engine_mcp_shutdown(e);
             return EXIT_OK;
         }
+        /* the budget check on a plain final turn: the ask lands now, the
+           next turn's answer is the handoff */
+        if (compaction_due(e)) {
+            engine_emit_record(e, out.final_rec);
+            emit_user_text(e, prompt_compaction_ask);
+            e->compact_armed = true;
+            continue;
+        }
         engine_emit_record(e, out.final_rec);
         engine_mcp_shutdown(e);
         return EXIT_OK;
-    }
-}
+        }
+        }
 
 /* ================= stdin reader thread ================= */
 

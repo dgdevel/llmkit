@@ -130,8 +130,16 @@ static void agent_sink_fn(void *ctx, cJSON *rec) {
             } else if (k == R_ERROR) {
             const char *code = rec_str(rec, "code");
             const char *msg = rec_str(rec, "message");
-            fprintf(stderr, "[helper] ! %s: %s\n", code ? code : "error",
-                msg ? msg : "");
+            if (code && !strcmp(code, EC_COMPACTION)) {
+                /* the helper's own automatic compaction: its report is a
+                   status line in the mirror, not a failure */
+                char ts[20] = "";
+                helper_stamp(ts, sizeof ts);
+                fprintf(stderr, "[helper] %s%s\n", ts, msg ? msg : "");
+            } else {
+                fprintf(stderr, "[helper] ! %s: %s\n", code ? code : "error",
+                        msg ? msg : "");
+            }
             fflush(stderr);
             }
             }

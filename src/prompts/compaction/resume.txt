@@ -1,0 +1,1 @@
+The conversation was compacted after the token budget was reached: the tool traffic and the reasoning of the previous context are gone, your todo list summary and the handoff reply stand. Go on with the work from where you stopped.

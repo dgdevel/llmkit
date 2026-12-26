@@ -8479,7 +8479,7 @@ static void test_agent(void) {
         check(repl_helper_build(&c, "sys text", base, "/bin", false,
                                 NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
-                                &srv, false) == EXIT_OK,
+                                &srv, false, -1, 0) == EXIT_OK,
               "helper: build ok");
         check(srv != NULL, "helper: server entry built");
         check_str(rec_str(srv, "type"), "stdio",
@@ -8527,7 +8527,8 @@ static void test_agent(void) {
             check(repl_helper_build(&c, "sys text", base, "/bin", true,
                                     NULL, 10.0, true, e,
                                     seedp2, sizeof seedp2, cfgp2,
-                                    sizeof cfgp2, &srv2, false) == EXIT_OK,
+                                    sizeof cfgp2, &srv2, false,
+                                    -1, 0) == EXIT_OK,
                   "helper: build ok (verbose case)");
             if (srv2) cJSON_Delete(srv2);
             engine_free(e);
@@ -8560,7 +8561,8 @@ static void test_agent(void) {
             check(repl_helper_build(&c, "sys text", base, "/bin", false,
                                     "node p1.js\x1fpython3 p2.py", 5.0,
                                     false, e, seedp3, sizeof seedp3, cfgp3,
-                                    sizeof cfgp3, &srv3, false) == EXIT_OK,
+                                    sizeof cfgp3, &srv3, false,
+                                    -1, 0) == EXIT_OK,
                   "helper: build ok (plugin case)");
             if (srv3) cJSON_Delete(srv3);
             engine_free(e);
@@ -8598,7 +8600,7 @@ static void test_agent(void) {
             check(repl_helper_build(&hc, "sys text", base, "/bin", false,
                                     NULL, 10.0, true, e, seedp4,
                                     sizeof seedp4, cfgp4, sizeof cfgp4,
-                                    &srv4, false) == EXIT_OK,
+                                    &srv4, false, -1, 0) == EXIT_OK,
                   "helper: build ok (own endpoint case)");
             if (srv4) cJSON_Delete(srv4);
             engine_free(e);
@@ -8638,7 +8640,7 @@ static void test_agent(void) {
         check(repl_helper_build(&c, "s", with_helper, "/bin", false,
                                 NULL, 10.0, true, e,
                                 seedp, sizeof seedp, cfgp, sizeof cfgp,
-                                &srv, false) == EXIT_OK,
+                                &srv, false, -1, 0) == EXIT_OK,
               "helper: build ok (cut case)");
         if (srv) cJSON_Delete(srv);
         engine_free(e);
@@ -12302,10 +12304,205 @@ static void test_tlist_compact(void) {
               "tlist compact: slash applies level 3");
         repl_session_free(&r);
         call_cfg_free(&c);
-    }
-}
+        }
+        }
 
-int main(void) {
+        /* ================= automatic compaction ================= */
+
+        /* a fake wire with the usage seam the compaction reads: fwire's turn
+           behaviour, plus a per-turn usage reading (the scripted rounds vary
+           it: over the limit, then low after the compaction) */
+        typedef struct cfwire {
+            fwire_t f;
+            const double *ins;  /* per turn input_tokens */
+            const double *outs; /* per turn output_tokens */
+            int n;              /* their length (>= the turn count) */
+        } cfwire_t;
+
+        static bool cfw_usage(const wire_t *wp, double *in, double *out,
+                              bool *have_in, bool *have_out) {
+            cfwire_t *w = (cfwire_t *)wp;
+            int pos = w->f.pos > 0 ? w->f.pos - 1 : 0; /* the turn that just ran */
+            if (pos >= w->n) pos = w->n - 1;
+            *in = w->ins[pos];
+            *out = w->outs[pos];
+            *have_in = *have_out = true;
+            return true;
+        }
+
+        static wire_t *cfw_new(fturn_t *turns, int n, const double *ins,
+                               const double *outs) {
+            cfwire_t *w = calloc(1, sizeof *w);
+            fwire_t *tmp = (fwire_t *)fwire_new(turns, n);
+            w->f = *tmp; /* shallow copy of the vtable + state; the shell is
+                            freed below (its buffers are empty at this point) */
+            free(tmp);
+            w->ins = ins;
+            w->outs = outs;
+            w->n = n;
+            w->f.base.usage = cfw_usage;
+            return &w->f.base;
+        }
+
+        static void test_auto_compaction(void) {
+        cap_t cap = { 0 };
+        /* build the fake wire by hand: fwire's behaviour plus the usage seam */
+        fturn_t turns[] = {
+        /* round 1: a tool call (the transcript gets tool records) */
+        { .recs = (const char *[]){
+              "{\"type\":\"tool_request\",\"tool\":\"a.t1\",\"arguments\":{},\"id\":\"c1\"}"},
+          .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+        /* round 2: usage over the limit lands on the final record */
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"working\",\"partial\":false,"
+              "\"usage\":{\"input_tokens\":900,\"output_tokens\":50}}"},
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        /* round 3: the handoff summary (the ask's answer) */
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"STATE: item 1 done, need file x\","
+              "\"partial\":false,\"usage\":{\"input_tokens\":1000,\"output_tokens\":80}}"},
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        /* round 4: the work goes on after the resume record */
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"resumed\",\"partial\":false,"
+              "\"usage\":{\"input_tokens\":300,\"output_tokens\":20}}"},
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t tools[] = { { .tool = "a.t1", .text = "big tool output", .rc = 0 } };
+        /* per turn input tokens: the tool round under the limit, the final
+           round over it (the ask lands), the summary round (armed: compact),
+           the resumed round under it (clean end) */
+        const double ins[] = { 100, 900, 1000, 300 };
+        const double outs[] = { 10, 50, 80, 20 };
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        g_factory_wire = cfw_new(turns, 4, ins, outs);
+        engine_t *e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\",\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"options\",\"compaction_tokens\":500}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]}");
+        check(engine_start(e) == 0, "auto compaction: start ok");
+        check(e->compact_tokens == 500 && e->compact_level == 3,
+          "auto compaction: options cache (tokens, default level 3)");
+        cap_reset(&cap);
+        int rc = engine_run(e);
+        check(rc == EXIT_OK, "auto compaction: run exits 0");
+        /* the flow: tool traffic, ask (user record), summary, compaction
+        report, resume record, the resumed answer, clean end */
+        int n_user = 0, n_ask = 0, n_resume = 0, n_comp = 0, n_resp = 0;
+        bool tool_gone_after = false, saw_tool = false;
+        for (size_t i = 0; i < cap.n; i++) {
+        cJSON *r = cJSON_Parse(cap.v[i]);
+        if (!r) continue;
+        int k = rec_classify(r);
+        const char *tx = rec_str(r, "text");
+        if (k == R_USER) {
+            n_user++; /* the opening q was fed before the capture reset:
+                         only the ask and the resume land here */
+            if (strstr(cap.v[i], "reached its token budget")) n_ask++;
+            if (strstr(cap.v[i], "was compacted after the token budget"))
+                n_resume++;
+        } else if (k == R_ERROR &&
+                   !strcmp(rec_str(r, "code") ? rec_str(r, "code") : "",
+                           EC_COMPACTION)) {
+            n_comp++;
+        }
+        if (k == R_TOOL_RESPONSE) saw_tool = true;
+        if (k == R_RESPONSE && tx && !strcmp(tx, "resumed")) n_resp++;
+        cJSON_Delete(r);
+        }
+        check(saw_tool, "auto compaction: the tool round ran");
+        check(n_ask == 1, "auto compaction: the ask landed once");
+        check(n_resume == 1, "auto compaction: the resume record landed once");
+        check(n_comp == 1 && e->compactions == 1,
+          "auto compaction: one compaction, one report");
+        check(n_resp == 1, "auto compaction: the work resumed after it");
+        check(n_user == 2, "auto compaction: the ask and the resume records");
+        /* the transcript after: tool records dropped (level 3 drops tools and
+        thinking), the summary and the resume record survive */
+        {
+        bool treq = false, tres = false;
+        for (size_t i = 0; i < e->tr.n; i++) {
+            if (e->tr.v[i]->kind == T_TREQ) treq = true;
+            if (e->tr.v[i]->kind == T_TRESP) tres = true;
+        }
+        tool_gone_after = !treq && !tres;
+        }
+        check(tool_gone_after, "auto compaction: level 3 dropped the tool records");
+        engine_free(e);
+        cap_reset(&cap);
+
+        /* below the limit: nothing happens */
+        g_factory_wire = cfw_new(turns, 4, ins, outs);
+        e = engine_new(cap_fn, &cap);
+        e->wire_factory = script_factory;
+        e->tool_exec = ftool_exec;
+        e->inq = queue_new();
+        feed_line(e, "{\"type\":\"llm\",\"endpoint_protocol\":\"openai\",\"api_base\":\"http://x\"}");
+        feed_line(e, "{\"type\":\"options\",\"compaction_tokens\":5000}");
+        feed_line(e, "{\"type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"q\"}]}");
+        check(engine_start(e) == 0, "auto compaction: start ok (under limit)");
+        cap_reset(&cap);
+        g_ftools = (ftool_script_t){ tools, 1, 0 };
+        rc = engine_run(e);
+        check(rc == EXIT_OK && e->compactions == 0,
+          "auto compaction: under the limit nothing compacts");
+        engine_free(e);
+        cap_reset(&cap);
+
+        /* the flag extraction */
+        {
+        char *av[] = {"--openai", "http://x", "--compaction-tokens", "1200",
+                      "--compaction-level", "2"};
+        long toks = -1;
+        int lvl = 0;
+        char err[128] = "";
+        int n = repl_compaction_extract(6, av, &toks, &lvl, err, sizeof err);
+        check(n == 2 && toks == 1200 && lvl == 2,
+              "auto compaction: flags extracted, values taken");
+        char *bad[] = {"--compaction-level", "4"};
+        check(repl_compaction_extract(2, bad, &toks, &lvl, err, sizeof err) == -1,
+              "auto compaction: level 4 rejected");
+        char *bad2[] = {"--compaction-tokens", "0"};
+        check(repl_compaction_extract(2, bad2, &toks, &lvl, err, sizeof err) == -1,
+              "auto compaction: tokens 0 rejected");
+        }
+
+        /* the helper seed carries the compaction flags in its options record */
+        {
+        call_cfg_t c;
+        repl_cfg(&c, PROTO_OPENAI);
+        engine_t *he = engine_new(cap_fn, &cap);
+        char seed_path[512] = "", cfg_path[512] = "";
+        cJSON *srv = NULL;
+        int hrc = repl_helper_build(&c, "helper prompt", NULL, "/x", false,
+                                    NULL, 10.0, true, he, seed_path,
+                                    sizeof seed_path, cfg_path,
+                                    sizeof cfg_path, &srv, false,
+                                    1200, 2);
+        check(hrc == EXIT_OK && srv != NULL, "auto compaction: helper seed built");
+        cJSON_Delete(srv);
+        if (hrc == EXIT_OK) {
+            FILE *sf = fopen(seed_path, "r");
+            char lb[1024];
+            bool opts_ok = false;
+            while (sf && fgets(lb, sizeof lb, sf))
+                if (strstr(lb, "\"compaction_tokens\":1200") &&
+                    strstr(lb, "\"compaction_level\":2"))
+                    opts_ok = true;
+            if (sf) fclose(sf);
+            check(opts_ok, "auto compaction: the flags ride the helper seed");
+        }
+        repl_helper_cleanup(seed_path, cfg_path);
+        engine_free(he);
+        call_cfg_free(&c);
+        }
+        cap_destroy(&cap);
+        }
+
+        int main(void) {
     setenv("LLMKIT_EXEC_WAIT_MS", "2000", 1); /* process_exec tests: fast */
     signals_init();
     http_global_init();
@@ -12375,6 +12572,8 @@ int main(void) {
     fprintf(stderr, "selfcheck: tlist compact\n");
     test_tlist_compact();
     test_compaction();
+    fprintf(stderr, "selfcheck: automatic compaction\n");
+    test_auto_compaction();
     fprintf(stderr, "selfcheck: html tools\n");
     test_html();
     fprintf(stderr, "selfcheck: acp\n");

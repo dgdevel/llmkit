@@ -132,7 +132,7 @@ minimal:
 complete (every field, with its default spelled out):
 
 ```
-{"type":"options","max_tool_rounds":8,"tool_call_timeout":30,"stream_interval":1,"llm_connect_timeout":5,"llm_read_timeout":1200,"retain_context":false,"verbose":false}
+{"type":"options","max_tool_rounds":8,"tool_call_timeout":30,"stream_interval":1,"llm_connect_timeout":5,"llm_read_timeout":1200,"retain_context":false,"verbose":false,"compaction_tokens":120000,"compaction_level":3}
 ```
 
 | field | type | default | description |
@@ -144,6 +144,8 @@ complete (every field, with its default spelled out):
 | `llm_read_timeout` | number (seconds) | `1200` | budget for response data from the endpoint, first byte and between chunks alike. Expiry surfaces as a fatal `http_error` |
 | `retain_context` | boolean | `false` | only meaningful in an `agent-as-tool` seed (whether `invoke` keeps one growing conversation). The runner accepts and ignores it |
 | `verbose` | boolean | `false` | only meaningful in an `agent-as-tool` seed (the helper's stderr mirror renders the whole thinking and tool traffic: full arguments, whole replies). The runner accepts and ignores it. `llmkit agent --verbose` writes it into its helper's seed |
+| `compaction_tokens` | number | off | automatic compaction budget. After each model round whose reported `input_tokens` reach the value (and tool traffic exists to shrink), the engine appends a user record asking the model to stop and summarize its todo list state and the resources needed; the next cleanly completed turn is the handoff, the transcript compacts (`compaction_level`), a resume user record restarts the work. A non-fatal `compaction` error record reports each run |
+| `compaction_level` | number | `3` | the level of the automatic compaction, same scale as `llmkit compaction` (1 rewrite tool responses, 2 drop tool records, 3 drop reasoning too). Outside 1-3 falls back to 3 |
 
 ## system
 

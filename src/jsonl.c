@@ -138,6 +138,7 @@ static const opt_def_t option_types[] = {
     { "stream_interval", true },   { "llm_connect_timeout", true },
     { "llm_read_timeout", true },  { "retain_context", false },
     { "verbose", false },
+    { "compaction_tokens", true }, { "compaction_level", true },
 };
 
 static const char *const known_inference[] = {
