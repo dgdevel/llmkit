@@ -61,9 +61,18 @@ void dspy_rule(dspy_t *s, char glyph) {
     if (w <= 0) w = 80;
     char line[512];
     if (w > (int)sizeof line - 2) w = (int)sizeof line - 2;
-    size_t tsl = stamp_now(line, sizeof line);
-    if ((int)tsl > w) tsl = (size_t)w; /* pathological width: stamp only */
-    memset(line + tsl, glyph, (size_t)w - tsl);
+    void dspy_rule(dspy_t *s, char glyph) {
+        dspy_ensure_nl(s);
+        int w = tty_cols(s->out);
+        if (w <= 0) w = 80;
+        char line[512];
+        if (w > (int)sizeof line - 2) w = (int)sizeof line - 2;
+        /* plain glyph row: no wall-clock stamp leads the rule (the elapsed
+           clock owns the status lines, a rule carries no reading of its own) */
+        memset(line, glyph, (size_t)w);
+        line[w] = '\n';
+        dspy_write(s, line, (size_t)w + 1);
+    }
     line[w] = '\n';
     dspy_write(s, line, (size_t)w + 1);
 }

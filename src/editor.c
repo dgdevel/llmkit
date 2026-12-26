@@ -296,9 +296,9 @@ int plain_line(plain_reader_t *pr, buf_t *line) {
 
 /* ================= wall clock stamp ================= */
 
-/* "[HH:MM:SS] " - the wall-clock stamp of a separator or the timing line.
-   localtime's static buffer is safe here: both callers draw from their own
-   single thread. Returns the length written. */
+/* "[HH:MM:SS] " - the wall-clock stamp of a replay's timing line.
+    localtime's static buffer is safe here: the caller draws from its own
+    single thread. Returns the length written. */
 size_t stamp_now(char *dst, size_t cap) {
     if (cap < 12) return 0;
     time_t t = time(NULL);

@@ -1377,6 +1377,7 @@ typedef struct dspy {
 void dspy_write(dspy_t *s, const char *t, size_t n);
 void dspy_write_str(dspy_t *s, const char *t);
 void dspy_ensure_nl(dspy_t *s);
+/* a full-width glyph rule: plain dashes, no stamp leads it */
 void dspy_rule(dspy_t *s, char glyph);
 void dspy_sep_flush(dspy_t *s);
 void dspy_styled(dspy_t *s, const char *on, const char *text);
