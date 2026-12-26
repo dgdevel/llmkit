@@ -61,21 +61,12 @@ void dspy_rule(dspy_t *s, char glyph) {
     if (w <= 0) w = 80;
     char line[512];
     if (w > (int)sizeof line - 2) w = (int)sizeof line - 2;
-    void dspy_rule(dspy_t *s, char glyph) {
-        dspy_ensure_nl(s);
-        int w = tty_cols(s->out);
-        if (w <= 0) w = 80;
-        char line[512];
-        if (w > (int)sizeof line - 2) w = (int)sizeof line - 2;
-        /* plain glyph row: no wall-clock stamp leads the rule (the elapsed
-           clock owns the status lines, a rule carries no reading of its own) */
-        memset(line, glyph, (size_t)w);
-        line[w] = '\n';
-        dspy_write(s, line, (size_t)w + 1);
-    }
+    /* plain glyph row: no wall-clock stamp leads the rule (the elapsed
+       clock owns the status lines, a rule carries no reading of its own) */
+    memset(line, glyph, (size_t)w);
     line[w] = '\n';
     dspy_write(s, line, (size_t)w + 1);
-}
+    }
 
 /* the block's light separator, drawn lazily: a block whose text stays
    empty renders nothing, separator included (requirements sec.12).
