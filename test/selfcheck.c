@@ -6314,10 +6314,12 @@ static void test_skill_store_roundtrip(void) {
               "skills cmd: the plain repl lists nothing");
         repl_session_free(&r);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* no turn ran: the engine never
+                                          took it */
         g_factory_wire = NULL;
-    }
+        }
 
-    /* ---- empty catalog ---- */
+        /* ---- empty catalog ---- */
     {
         chdir("/tmp/llmkit-test-skills-cmd");
         setenv("HOME", "/tmp/llmkit-test-skills-cmd/nohome", 1);
@@ -6331,6 +6333,8 @@ static void test_skill_store_roundtrip(void) {
               "skills cmd: no skills installed reported");
         repl_session_free(&r);
         call_cfg_free(&c);
+        fwire_destroy(g_factory_wire); /* no turn ran: the engine never
+                                          took it */
         g_factory_wire = NULL;
     }
 
