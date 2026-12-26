@@ -14,12 +14,11 @@
    tool boundaries (the repl SIGINT path); the reader thread holds the
    next request until the turn is done, then it resumes.
 
-   Limitation: one process, one cwd. Every session/new chdir()s to its
-   workspace, so two live sessions rooted at different directories
-   would fight over the working directory (the builtin tools resolve
-   relative paths against it). Zed runs one agent process per panel
-   tab in practice; the server never refuses a second session, it just
-   shares the last cwd. */
+   Sessions: one process, many sessions. Each session/new carries its
+   workspace on the session (cwd): the builtin child spawns with its
+   own --cwd, the headstart listing and the AGENTS.md/USER.md reads
+   take the explicit dir - no process chdir, so two live sessions
+   rooted at different directories coexist. */
 #include "llmkit.h"
 #include "prompts.gen.h"
 
@@ -699,6 +698,20 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
         cJSON *opts = repl_build_options(NULL);
         engine_apply_config_record(s->e, opts);
         cJSON_Delete(opts);
+    }
+    if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE) {
+        /* the agent's head start: the workspace listing as the first
+           extra system block, ahead of AGENTS.md - the tool call the
+           model would open with, answered before the first prompt. the
+           entries print as ./name relative to the session's own cwd (the
+           builtin child's --cwd); an unreadable directory leaves the
+           prompt as is, the model lists on its own */
+        char *ls = builtin_headstart_listing(s->cwd);
+        if (ls) {
+            rc = system_append_block(s->e, c.system, ls);
+            free(ls);
+            if (rc == 0) c.system = NULL; /* carried: AGENTS.md appends */
+        }
     }
     if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE) {
         /* AGENTS.md rides after the prompt - read from the session's

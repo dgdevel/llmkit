@@ -46,7 +46,9 @@ typedef struct walk_ctx {
     bool cap;     /* apply BM_LIST_CAP (the tool calls; not headstart) */
     size_t shown; /* lines written so far */
     size_t total; /* every line the walk would have written */
-} walk_ctx_t;
+    size_t cut;   /* bytes of path to drop when printing (headstart: the
+                     root prefix, so a non-cwd workspace lists ./name) */
+    } walk_ctx_t;
 
 /* one reply line under the cap: counts every would-be line, allows
    the write only while the budget holds */
@@ -57,13 +59,25 @@ static bool line_budget(walk_ctx_t *w) {
     return true;
 }
 
-static void entry_line(buf_t *out, const char *path, const struct stat *st,
-                       unsigned long long lines, bool has_lines) {
+static void entry_line(buf_t *out, const char *path, size_t cut,
+                        const struct stat *st, unsigned long long lines,
+                        bool has_lines) {
     char perm[4], hs[48];
     bm_perms_of(path, perm);
     bm_human_size((unsigned long long)st->st_size, hs, sizeof hs);
-    buf_appendf(out, "%s %s %s%s", perm, hs, path,
-                S_ISDIR(st->st_mode) ? "/" : "");
+    /* a cut root (headstart) leaves "/name" or "./name": both print
+       as ./name; the tools' own paths (cut 0) print as given */
+    const char *shown = path;
+    if (cut) {
+        shown = path + cut;
+        if (*shown == '/') shown++;
+        else if (shown[0] == '.' && shown[1] == '/') shown += 2;
+        buf_appendf(out, "%s %s ./%s%s", perm, hs, shown,
+                    S_ISDIR(st->st_mode) ? "/" : "");
+    } else {
+        buf_appendf(out, "%s %s %s%s", perm, hs, shown,
+                    S_ISDIR(st->st_mode) ? "/" : "");
+    }
     if (has_lines) buf_appendf(out, ", %llu lines", lines);
     else if (S_ISDIR(st->st_mode)) {
         /* a hidden directory the walk will not descend into unless the
@@ -79,7 +93,8 @@ static void emit_entry(walk_ctx_t *w, const char *path,
                        const struct stat *st) {
     if (!w->content && !bm_rx_match(&w->rx, path, strlen(path))) return;
     if (S_ISDIR(st->st_mode)) {
-        if (!w->content && line_budget(w)) entry_line(w->out, path, st, 0, false);
+        if (!w->content && line_budget(w))
+            entry_line(w->out, path, w->cut, st, 0, false);
         return;
     }
     if (w->content) {
@@ -134,7 +149,7 @@ static void emit_entry(walk_ctx_t *w, const char *path,
             nlines++;
         }
         if (total && line_budget(w)) {
-            entry_line(w->out, path, st, nlines, true);
+            entry_line(w->out, path, w->cut, st, nlines, true);
             for (size_t h = 0; h < nhits; h++) {
                 const unsigned char *ln = (const unsigned char *)b.data + hits[h].off;
                 size_t keep = utf8_cut(ln, hits[h].len);
@@ -151,7 +166,7 @@ static void emit_entry(walk_ctx_t *w, const char *path,
     }
     tscan_t ts = bm_scan_text(path, BM_FILE_CAP);
     if (!line_budget(w)) return;
-    entry_line(w->out, path, st, ts.lines, ts.ok && ts.textual);
+    entry_line(w->out, path, w->cut, st, ts.lines, ts.ok && ts.textual);
 }
 
 static void walk_dir(walk_ctx_t *w, const char *dirpath, int depth) {
@@ -208,9 +223,13 @@ static bool walk_start(walk_ctx_t *w, const char *root, char *err,
 /* the agent's head start: the first listing the model would otherwise
    call for - files_list(".", ".*", false, true), the working
    directory's entries, hidden ones included (their marker says which
-   hold more), under a one-line header. malloc'd text, NULL when the
-   directory cannot be read */
-char *builtin_headstart_listing(void) {
+   hold more), under a one-line header. dir: the workspace to list
+   (NULL/empty = the cwd); the entries print relative to it as ./name,
+   the form the session's tools resolve - the acp server lists its
+   per-session workspace this way without a process chdir. malloc'd
+   text, NULL when the directory cannot be read */
+char *builtin_headstart_listing(const char *dir) {
+    if (!dir || !*dir) dir = ".";
     buf_t out;
     buf_init(&out);
     buf_append_str(&out, "Content of current working directory\n");
@@ -220,9 +239,12 @@ char *builtin_headstart_listing(void) {
         buf_free(&out);
         return NULL;
     }
-    walk_ctx_t w = { &out, rx, false, false, true, false, 0, 0 };
+    /* cut drops the root prefix; a following '/' or the '.' of "./" goes
+       with it, so every entry prints as ./name whatever the root was */
+    size_t cut = strlen(dir);
+    walk_ctx_t w = { &out, rx, false, false, true, false, 0, 0, cut };
     char err[256] = "";
-    bool ok = walk_start(&w, ".", err, sizeof err);
+    bool ok = walk_start(&w, dir, err, sizeof err);
     regfree(&rx);
     size_t head = strlen("Content of current working directory\n");
     if (!ok || out.len <= head) {
@@ -298,7 +320,7 @@ static void tool_files(const cJSON *args, buf_t *out, bool *is_error,
             free(path);
             path = pidp;
             struct stat pst;
-            walk_ctx_t w = { out, rx, true, false, hidden, true, 0, 0 };
+            walk_ctx_t w = { out, rx, true, false, hidden, true, 0, 0, 0 };
             if (stat(path, &pst) == 0 && S_ISREG(pst.st_mode))
                 emit_entry(&w, path, &pst);
             regfree(&rx);
@@ -312,7 +334,7 @@ static void tool_files(const cJSON *args, buf_t *out, bool *is_error,
             return;
         }
     }
-    walk_ctx_t w = { out, rx, content, recurse, hidden, true, 0, 0 };
+    walk_ctx_t w = { out, rx, content, recurse, hidden, true, 0, 0, 0 };
     char werr[256] = "";
     bool ok = walk_start(&w, path, werr, sizeof werr);
     regfree(&rx);

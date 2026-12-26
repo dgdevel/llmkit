@@ -11670,6 +11670,81 @@ static void test_acp_turn(void) {
     g_acp_tool_exec = NULL;
     }
 
+    /* --bundle full: the session's head start - the workspace listing as
+    the system block after the prompt, entries relative (./name) to the
+    session's own cwd, not the server process's working directory */
+    static void test_acp_headstart(void) {
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    g_factory_wire = fwire_new(turns, 1);
+    g_acp_wire_factory = acp_ftool_factory;
+
+    const char *dir = "/tmp/llmkit-test-acp-hs";
+    system("rm -rf /tmp/llmkit-test-acp-hs");
+    check(system("mkdir -p /tmp/llmkit-test-acp-hs/.dotdir") == 0,
+          "acp: headstart dir made");
+    write_file("/tmp/llmkit-test-acp-hs/marker.txt", "x\n");
+    write_file("/tmp/llmkit-test-acp-hs/.dotdir/inner.txt", "y\n");
+    /* the server process sits elsewhere: the listing must still be the
+       session's workspace */
+    char cwdbuf[4096];
+    const char *oldcwd = getcwd(cwdbuf, sizeof cwdbuf) ? cwdbuf : "/tmp";
+    chdir("/tmp");
+
+    void *st = acp_test_state_new("--openai http://x --bundle full");
+    check(st != NULL, "acp: headstart test state builds");
+    char line[512];
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+             "\"params\":{\"cwd\":\"%s\",\"mcpServers\":[]}}",
+             dir);
+    char *ob = acp_serve_one(st, line);
+    char sid[80] = "";
+    {
+        const char *q = ob ? strstr(ob, "\"sessionId\":\"") : NULL;
+        if (q) {
+            q += strlen("\"sessionId\":\"");
+            size_t i = 0;
+            while (q[i] && q[i] != '"' && i + 1 < sizeof sid) {
+                sid[i] = q[i];
+                i++;
+            }
+            sid[i] = '\0';
+        }
+    }
+    free(ob);
+    check(sid[0] != '\0', "acp: headstart session id");
+
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+             "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+             "[{\"type\":\"text\",\"text\":\"hi\"}]}}",
+             sid);
+    ob = acp_serve_one(st, line);
+    check(ob && strstr(ob, "the answer") != NULL,
+          "acp: headstart turn runs");
+    free(ob);
+    {
+        const char *p = strstr(g_seen_system, prompt_system_prompts_agent_nohelper);
+        const char *hdr = strstr(g_seen_system,
+                                 "Content of current working directory\n");
+        const char *mk = strstr(g_seen_system, "./marker.txt");
+        const char *dot = strstr(g_seen_system, "./.dotdir/ (files inside)");
+        check(p == g_seen_system && hdr && mk && dot && hdr > p && mk > hdr &&
+                  dot > hdr && !strstr(g_seen_system, "inner.txt"),
+              "acp: headstart lists the session workspace after the prompt, "
+              "relative entries, dot dir marked, not descended");
+    }
+
+    acp_test_state_free(st);
+    g_acp_wire_factory = NULL;
+    chdir(oldcwd);
+    system("rm -rf /tmp/llmkit-test-acp-hs");
+    }
+
     /* --brave-key parses like the other value flags: accepted once (with
     and without --bundle), rejected twice and without a value */
     static void test_acp_brave_key(void) {
@@ -11695,6 +11770,7 @@ static void test_acp(void) {
     test_acp_turn();
     test_acp_bundle_prompt();
     test_acp_skill_inject();
+    test_acp_headstart();
     test_acp_brave_key();
 }
 

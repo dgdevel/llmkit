@@ -706,9 +706,10 @@ static int store_load(engine_t *e, FILE *out, const char *path,
 /* one more text block appended to the session's system record: the
    record's current blocks are kept (empty prompt text and no record
    yet leave the block standing alone), the new one rides last.
-   validate_content vets the assembled record */
-static int system_append_block(engine_t *e, const char *prompt_text,
-                               const char *block) {
+   validate_content vets the assembled record. shared with the acp
+   server (headstart listing, AGENTS.md, USER.md) */
+int system_append_block(engine_t *e, const char *prompt_text,
+                        const char *block) {
     cJSON *sys = cJSON_CreateObject();
     cJSON_AddStringToObject(sys, "type", "system");
     cJSON *content = cJSON_AddArrayToObject(sys, "content");
@@ -2022,7 +2023,7 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
         cJSON_Delete(sys);
     }
     if (sl->o->headstart) {
-        char *ls = builtin_headstart_listing();
+        char *ls = builtin_headstart_listing(NULL);
         if (ls) {
             if (sl->o->full_tools) headstart_show(d, ls);
             int rc = system_append_block(e, NULL, ls);
@@ -2715,7 +2716,7 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
            the tool call the model would open with, answered before the
            first prompt. an unreadable directory leaves the prompt as
            is, the model lists on its own */
-        char *ls = builtin_headstart_listing();
+        char *ls = builtin_headstart_listing(NULL);
         if (ls) {
             if (o->full_tools) headstart_show(&sink.d, ls);
             rc = system_append_block(e, cfg.system, ls);

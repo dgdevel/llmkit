@@ -934,7 +934,7 @@ bool builtin_regex_match(const char *pattern, const char *text,
 /* the agent's head-start listing: files_list(".", ".*", false, true) -
    the working directory's entries, hidden included; malloc'd text,
    NULL when the directory cannot be read */
-char *builtin_headstart_listing(void);
+char *builtin_headstart_listing(const char *dir);
 /* readability-style reduction of an html page plus conversion to markdown;
    returns a malloc'd string ("" on parse failure, never NULL) */
 char *builtin_html_to_markdown(const char *html, size_t n);
@@ -1226,6 +1226,10 @@ int repl_run(const call_cfg_t *c, int in_fd, FILE *out, const char *exe_path,
    block after prompt_text (NULL = no leading block); returns the exit
    code on a read/validation failure, 0 otherwise (shared with acp.c) */
 int inject_agents_md(engine_t *e, const char *dir, const char *prompt_text);
+/* append one text block to the system record, prompt_text first when
+   the record is new (shared with acp.c: the headstart listing) */
+int system_append_block(engine_t *e, const char *prompt_text,
+                        const char *block);
 /* inject .agents/USER.md of dir (NULL/empty = the cwd) then
    $HOME/.agents/USER.md, first found wins, as one more text block after
    prompt_text; 0 when absent or on success, exit code on failure
