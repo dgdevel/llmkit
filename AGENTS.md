@@ -59,5 +59,5 @@ make check
 - Prompt changes: edit the `.txt` files in `src/prompts/`. The build compiles them into the binary automatically.
 - Code style: follow the existing C11 patterns. Use `src/buf.c` for buffer management and `src/jsonl.c` for JSON Lines processing.
 - Adding tools: add new built-in tools to `src/builtin.c` and add the matching prompt definitions in `src/prompts/mcp/`.
-- Skills: `skills_read` answers the raw skill text. In agent mode only (`e->skill_inject`, set by `cmd_agent_repl` and passed to the helper as `--skill-inject`) `run_tool` in `src/engine.c` moves the body into the `system` record as a `<skill name="...">` block and answers `skill loaded`; the store persists the `system` record for that reason.
+- Skills: `skills_read` answers the raw skill text. In agent mode only (`e->skill_inject`, set by `cmd_agent_repl` and passed to the helper as `--skill-inject`) `run_tool` in `src/engine.c` loads the body into the `system` record as a `<skill name="...">` block through `engine_skill_load` and answers `skill loaded`; the store persists the `system` record for that reason. The session's `/skills` command (`src/repl.c`, agent only) lists `builtin_skills_catalog()` and rides the same `engine_skill_load`.
 - Cross-platform: `src/vendor/regex` serves the Windows (MinGW) builds.

@@ -14,7 +14,9 @@
    an existing file's records through the prettyprint renderer before
    the first prompt. the session's system blocks in order: the bundled
    (or --system-prompt) prompt, the headstart listing, AGENTS.md,
-   USER.md, and --instructions <text> last. */
+   USER.md, and --instructions <text> last; every skill load (the
+   model's skills_read, the user's /skills) appends its own `<skill>`
+   block after them (engine.c engine_skill_load). */
 #include "llmkit.h"
 #include "prompts.gen.h"
 
@@ -1194,7 +1196,8 @@ static const struct {
     { "/compaction",
       "shrink the conversation: drop tool results, tool calls, reasoning" },
     { "/image", "attach an image to the next message" },
-};
+    { "/skills", "list the skills and load one into the conversation" },
+    };
 
 /* the reasoning-effort ladder /thinking lists: the common rungs of the
    provider families, least to most thinking. the endpoint itself has
@@ -1328,6 +1331,19 @@ static void complete_effort(void *ctx, const char *line,
          i++)
         if (!strncmp(effort_rungs[i], line ? line : "", n))
             editor_add_candidate(c, effort_rungs[i]);
+}
+
+/* tab completion over the skill ids of the /skills catalog (prefix
+   matches); ctx is the catalog json array */
+static void complete_skill(void *ctx, const char *line,
+                           editor_candidates_t *c) {
+    const cJSON *it;
+    cJSON_ArrayForEach(it, (const cJSON *)ctx) {
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
+        if (cJSON_IsString(id) && id->valuestring &&
+            strstr(id->valuestring, line ? line : "") == id->valuestring)
+            editor_add_candidate(c, id->valuestring);
+    }
 }
 
 /* tab completion on the slash commands: a line that starts with the
@@ -2201,6 +2217,145 @@ static int slash_image(slash_state_t *sl, const char *arg) {
     return 0;
 }
 
+/* `/skills`: the installed skills as a numbered list, the loaded ones
+   marked, then the pick - a number or an id, tab completion on the ids
+   (a tty) - loads the skill into the conversation exactly as the
+   model's own skills_read would: the body lands in the system record
+   as a `<skill name="...">` block (engine_skill_load), the user reads
+   `skill loaded: NAME`. an empty line or ctrl-c cancels, a repeat load
+   answers `skill already loaded: NAME`. agent mode only - the plain
+   repl keeps the skill text out of its system record (the engine's
+   skill_inject flag is off there), the command refuses. always 0:
+   whatever happens, the session continues */
+static int slash_skills(slash_state_t *sl, engine_t *e) {
+    dspy_t *d = sl->d;
+    if (!sl->o->skill_inject) {
+        dspy_ensure_nl(d);
+        dspy_write_str(d, "no skill loading in this session - agent "
+                          "attaches it\n");
+        return 0;
+    }
+    cJSON *cat = builtin_skills_catalog();
+    size_t n = cat ? cJSON_GetArraySize(cat) : 0;
+    if (!n) {
+        cJSON_Delete(cat);
+        dspy_ensure_nl(d);
+        dspy_write_str(d, "no skills installed\n");
+        return 0;
+    }
+    /* the list: index, id (aligned to the widest), the loaded marker */
+    size_t idw = 2;
+    const cJSON *it;
+    cJSON_ArrayForEach(it, cat) {
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(it, "id");
+        if (cJSON_IsString(id) && strlen(id->valuestring) > idw)
+            idw = strlen(id->valuestring);
+    }
+    dspy_ensure_nl(d);
+    dspy_write_str(d, "skills:\n");
+    size_t idx = 0;
+    cJSON_ArrayForEach(it, cat) {
+        const char *id = rec_str(it, "id");
+        const char *ds = rec_str(it, "description");
+        char ln[600];
+        int wn = snprintf(ln, sizeof ln, "  %2zu. %-*s  %s%s\n", ++idx,
+                          (int)idw, id ? id : "",
+                          engine_skill_loaded(e, id) ? "(loaded) " : "",
+                          ds ? ds : "");
+        dspy_write(d, ln, (size_t)wn >= sizeof ln ? sizeof ln - 1
+                                                  : (size_t)wn);
+    }
+    dspy_write_str(d, "(number or id - empty or ctrl-c cancels)\n");
+    const cJSON *pick = NULL;
+    for (;;) {
+        int r;
+        if (sl->ed) {
+            editor_tab_fn save_tab = sl->ed->on_tab;
+            void *save_ctx = sl->ed->tab_ctx;
+            sl->ed->on_tab = complete_skill;
+            sl->ed->tab_ctx = cat;
+            r = editor_line(sl->ed);
+            sl->ed->on_tab = save_tab;
+            sl->ed->tab_ctx = save_ctx;
+            if (r == ED_SUBMIT) {
+                buf_clear(&sl->pick);
+                buf_append(&sl->pick, sl->ed->line.data, sl->ed->line.len);
+            }
+        } else {
+            buf_clear(&sl->pick);
+            int pr = pick_read_line(sl->pr, &sl->pick);
+            r = pr == 0 ? ED_SUBMIT : pr == 1 ? ED_QUIT : ED_EOF;
+        }
+        if (r == ED_QUIT || r == ED_CLEAR) break; /* cancel */
+        if (r == ED_EOF) {
+            d->io_fail = true;
+            break;
+        }
+        /* trim, then number or id (the pick buffer is raw bytes:
+           terminate before the string walks) */
+        buf_append_byte(&sl->pick, '\0');
+        const char *s = sl->pick.data ? sl->pick.data : "";
+        while (*s == ' ' || *s == '\t') s++;
+        size_t slen = strlen(s);
+        while (slen && (s[slen - 1] == ' ' || s[slen - 1] == '\t')) slen--;
+        if (!slen) break; /* empty: cancel */
+        if (slen == 1 && s[0] >= '1' && s[0] <= '9' && (size_t)(s[0] - '0') <= n)
+            pick = cJSON_GetArrayItem(cat, s[0] - '1');
+        else {
+            const cJSON *cand;
+            cJSON_ArrayForEach(cand, cat) {
+                const char *cid = rec_str(cand, "id");
+                if (cid && strlen(cid) == slen && !strncmp(cid, s, slen))
+                    pick = cand;
+            }
+        }
+        if (pick) break;
+        char msg[300];
+        int mn = snprintf(msg, sizeof msg,
+                          "no '%.*s' in the list - pick again", (int)slen, s);
+        dspy_write(d, msg, (size_t)mn >= sizeof msg ? sizeof msg - 1
+                                                    : (size_t)mn);
+        dspy_write_str(d, "\n");
+        }
+        char id[128] = "";
+        if (pick) snprintf(id, sizeof id, "%s", rec_str(pick, "id"));
+        cJSON_Delete(cat);
+        if (!pick || !*id) return 0; /* canceled */
+        /* the body through the bundled skills_read, in-process: the same
+        path the model's call takes (the id, resolved against the same
+        roots) */
+        cJSON *args = cJSON_CreateObject();
+        cJSON_AddStringToObject(args, "name", id);
+        char *ja = cJSON_PrintUnformatted(args);
+        cJSON_Delete(args);
+        char *body = ja ? builtin_tool_call_text("skills_read", ja) : NULL;
+        cJSON_free(ja);
+        if (!body) {
+        char msg[300];
+        int mn = snprintf(msg, sizeof msg, "cannot read skill '%s'", id);
+        dspy_error_line(d, NULL, msg);
+        (void)mn;
+        return 0;
+        }
+        int lr = engine_skill_load(e, id, body);
+    free(body);
+    dspy_ensure_nl(d);
+    if (lr == 0) {
+        char msg[300];
+        int mn = snprintf(msg, sizeof msg, "skill loaded: %s", id);
+        dspy_write(d, msg,
+                   (size_t)mn >= sizeof msg ? sizeof msg - 1 : (size_t)mn);
+        dspy_write_str(d, "\n");
+    } else if (lr > 0) {
+        char msg[300];
+        int mn = snprintf(msg, sizeof msg, "skill already loaded: %s", id);
+        dspy_write(d, msg,
+                   (size_t)mn >= sizeof msg ? sizeof msg - 1 : (size_t)mn);
+        dspy_write_str(d, "\n");
+    } /* lr < 0: engine_skill_load emitted the fatal error line itself */
+    return 0;
+}
+
 /* the empty-line placeholder (design sec.12): dim gray through the
    editor's hints bridge, gone with the first typed byte, back on
    every cleared or submitted line - and off under the pickers' own
@@ -2290,6 +2445,16 @@ static int slash_dispatch(slash_state_t *sl, const char *s, engine_t *e) {
         int r = slash_compaction(sl, e);
         picker_prompt_off(sl);
         (void)r; /* whatever happened, the session continues */
+        return 0;
+    }
+    if (!strcmp(s, "/skills")) {
+        /* the bold `skill> ` prompt, styled like the session's own */
+        static _Thread_local char pp[80];
+        snprintf(pp, sizeof pp, "%sskill> ", sl->d->st->bold);
+        picker_prompt_on(sl, pp);
+        int r = slash_skills(sl, e);
+        picker_prompt_off(sl);
+        (void)r; /* cancel and failure alike leave the session intact */
         return 0;
     }
     {

@@ -96,8 +96,9 @@ Session control commands, entered at the prompt:
 | `/new` | Start a fresh conversation | Yes |
 | `/compaction` | Shrink the conversation: drop tool results, tool calls, reasoning | Yes |
 | `/image` | Attach an image to the next message | Yes |
+| `/skills` | List the installed skills and load one into the conversation | No |
 
-All commands are shared with `repl`; the two `/helper-*` ones matter when a helper subagent is attached (the agent default).
+All commands are shared with `repl`; the `/helper-*` ones and `/skills` need agent mode (a helper subagent attached, skill loading enabled - the agent default). `/skills` shows the skills the bundled `skills_search`/`skills_read` tools discover (`.agents/skills` from the working directory up to the repository root, then `~/.agents/skills`), marks the ones already loaded, and takes a number or an id (tab completion on a tty). The picked skill lands in the system prompt as one `<skill name="...">` block - the same effect as the model calling `skills_read` - without spending a model turn on it.
 
 ## MCP-REPL (`mcp-repl`)
 

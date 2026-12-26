@@ -316,6 +316,49 @@ void bm_skill_list_free(bm_skill_t *l) {
     free(l);
 }
 
+/* the installed skills as the /skills picker lists them: one json object
+   per skill in discovery order - id (the lookup key), name (the
+   frontmatter's, the id when absent) and description ("" when absent).
+   the frontmatter of every skill file is read for it; an unreadable file
+   still lists with its id. NULL when none is installed or on allocation
+   failure. free with cJSON_Delete */
+cJSON *builtin_skills_catalog(void) {
+    bm_skill_t *skills = NULL;
+    size_t n = bm_skill_list(&skills);
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) {
+        bm_skill_list_free(skills);
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char *nm = NULL, *ds = NULL;
+        buf_t b;
+        buf_init(&b);
+        if (bm_read_whole(skills[i].path, &b, BM_FILE_CAP) == 0 &&
+            !memchr(b.data ? b.data : "", 0, b.len)) {
+            nm = bm_fm_value(b.data, b.len, "name");
+            ds = bm_fm_value(b.data, b.len, "description");
+        }
+        buf_free(&b);
+        cJSON *it = cJSON_CreateObject();
+        if (!it) {
+            free(nm);
+            free(ds);
+            cJSON_Delete(arr);
+            bm_skill_list_free(skills);
+            return NULL;
+        }
+        cJSON_AddStringToObject(it, "id", skills[i].id);
+        cJSON_AddStringToObject(it, "name", nm && *nm ? nm : skills[i].id);
+        cJSON_AddStringToObject(it, "description", ds ? ds : "");
+        free(nm);
+        free(ds);
+        cJSON_AddItemToArray(arr, it);
+    }
+    bm_skill_list_free(skills);
+    return arr;
+}
+
 /* case-insensitive non-overlapping occurrence count of needle in a
    byte range (ascii case folding, like bm_ci_contains) */
 static unsigned long long ci_count(const char *hay, size_t haylen,

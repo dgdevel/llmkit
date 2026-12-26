@@ -149,7 +149,7 @@ complete (every field, with its default spelled out):
 
 The system prompt. The last `system` record wins. A new one replaces the previous instructions.
 
-In `llmkit agent` the engine emits a new `system` record every time a skill loads (`skills_read`): the record is the previous content plus one `<skill name="NAME">...</skill>` text block, so a consumer that replays the stream sees the full current prompt at every point. The conversation store (`--store`) persists these records; a resumed session rebuilds its loaded-skill set from them.
+In `llmkit agent` the engine emits a new `system` record every time a skill loads - through the model's `skills_read` or the user's `/skills` command: the record is the previous content plus one `<skill name="NAME">...</skill>` text block, so a consumer that replays the stream sees the full current prompt at every point. The conversation store (`--store`) persists these records; a resumed session rebuilds its loaded-skill set from them.
 
 minimal:
 

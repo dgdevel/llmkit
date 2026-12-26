@@ -669,6 +669,15 @@ void engine_set_vision(engine_t *e, bool on);
 /* rebuild the skill dedupe list from the system record's <skill name="...">
    blocks (a replayed store carries the blocks but not the list) */
 void engine_skill_loaded_rebuild(engine_t *e);
+/* is `name` already in the engine's loaded-skill dedupe list */
+bool engine_skill_loaded(const engine_t *e, const char *name);
+/* load one skill body into the system record as a `<skill name="...">`
+ * block (agent mode; both the skills_read intercept and the user's
+ * /skills command ride here): validates, applies and emits the new
+ * system record, adds the name to the dedupe list. 0 loaded, 1 the
+ * name is already loaded (nothing changes), -1 validation failure (a
+ * fatal invalid_record error is emitted) */
+int engine_skill_load(engine_t *e, const char *name, const char *body);
 /* the plugins' conversationResume gate (plugins.c): asks every plugin
    on one user record entering the conversation. 0 = go on, 1 = stop
    (msg holds the user-facing reason). source: "start"|"new"|"steer".
@@ -952,6 +961,13 @@ void builtin_set_brave_key(const char *key);
    tools/call request carries them. returns the malloc'd text payload,
    NULL on a failed call (unknown tool, bad arguments, is_error) */
 char *builtin_tool_call_text(const char *name, const char *json_args);
+/* the installed skills as one json array of {"id","name","description"}
+ * objects in discovery order (the same scan skills_search/skills_read
+ * walk: <cwd>/.agents/skills, parents up to the git root, then
+ * ~/.agents/skills). description is "" when the frontmatter omits it,
+ * name falls back to the id. NULL when no skill is installed or the
+ * scan runs out of memory. free with cJSON_Delete */
+cJSON *builtin_skills_catalog(void);
 
 /* ================= call.c ================= */
 

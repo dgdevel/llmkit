@@ -785,13 +785,15 @@ static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
     *text = nb;
     }
 
-    /* agent mode: a skills_read result is appended to the system record as
-    a `<skill name="...">` block (mirrors repl.c's system_append_block),
-    so it rides every later turn like AGENTS.md. returns false on
-    validation failure - the caller then falls back to the plain
-    response */
-    static bool skill_system_inject(engine_t *e, const char *name,
-                                const char *body) {
+    /* agent mode: a skill body is appended to the system record as
+    a `<skill name="...">` block - the load path both the skills_read
+    intercept (below) and the user's /skills command (repl.c) ride.
+    name is the lookup key of the dedupe list; body the raw skill text.
+    returns 0 loaded, 1 already loaded, -1 validation failure - the
+    caller then falls back to the plain response */
+    int engine_skill_load(engine_t *e, const char *name, const char *body) {
+    if (!name || !*name) name = "skill";
+    if (strset_in(e->skill_loaded, e->nskill_loaded, name)) return 1;
     buf_t b;
     buf_init(&b);
     buf_append_str(&b, "<skill name=\"");
@@ -800,7 +802,7 @@ static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
     buf_append_str(&b, body);
     buf_append_byte(&b, '\n');
     buf_append_str(&b, "</skill>");
-    if (!b.data) { buf_free(&b); return false; }
+    if (!b.data) { buf_free(&b); return -1; }
 
     cJSON *sys = cJSON_CreateObject();
     cJSON_AddStringToObject(sys, "type", "system");
@@ -821,14 +823,20 @@ static void fr_enrich(engine_t *e, trec_t *r, buf_t *text) {
     if (m) {
         free(m);
         cJSON_Delete(sys);
-        return false;
+        return -1;
     }
     engine_apply_config_record(e, sys); /* replaces e->system, cfg_epoch++ */
     /* the sink (and thus the store) must see the new system record:
-       engine_apply_config_record emits nothing on its own */
+        engine_apply_config_record emits nothing on its own */
     engine_emit_record(e, cJSON_Duplicate(sys, 1));
     cJSON_Delete(sys);
-    return true;
+    strset_add(&e->skill_loaded, &e->nskill_loaded, &e->capskill_loaded,
+               name);
+    return 0;
+    }
+
+    bool engine_skill_loaded(const engine_t *e, const char *name) {
+    return name && strset_in(e->skill_loaded, e->nskill_loaded, name);
     }
 
 static void run_tool(engine_t *e, trec_t *r) {
@@ -942,14 +950,9 @@ static void run_tool(engine_t *e, trec_t *r) {
             system record as a skill block, the model just reads
             "skill loaded" (dedupe by name: no second block) */
             if (e->skill_inject && !is_err && r->tool &&
-            !strcmp(r->tool, "skills_read") && result_text[0]) {
+                !strcmp(r->tool, "skills_read") && result_text[0]) {
             const char *name = rec_str(r->args, "name");
-            if (!name || !*name) name = "skill";
-            bool fresh = !strset_in(e->skill_loaded, e->nskill_loaded, name);
-            if (!fresh || skill_system_inject(e, name, result_text)) {
-                if (fresh)
-                    strset_add(&e->skill_loaded, &e->nskill_loaded,
-                               &e->capskill_loaded, name);
+            if (engine_skill_load(e, name, result_text) >= 0) {
                 cJSON *rec =
                     rec_tool_response(r->id, "skill loaded", false);
                 if (e->usage.have)

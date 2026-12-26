@@ -6232,6 +6232,114 @@ static void test_skill_store_roundtrip(void) {
     g_factory_wire = NULL;
     }
 
+    /* the /skills slash command (agent mode): the catalog lists the
+    installed skills, the pick loads the body into the system record
+    like the model's own skills_read (store line + dedupe), a bad pick
+    re-asks, an empty line cancels, the plain repl refuses */
+    static void test_skills_command(void) {
+    call_cfg_t c;
+    char cwdbuf[4096];
+    const char *oldcwd = getcwd(cwdbuf, sizeof cwdbuf) ? cwdbuf : "/tmp";
+    const char *oldhome = getenv("HOME");
+    system("rm -rf /tmp/llmkit-test-skills-cmd");
+    system("mkdir -p /tmp/llmkit-test-skills-cmd/cwd/.agents/skills/alpha "
+           "/tmp/llmkit-test-skills-cmd/cwd/.git");
+    write_file("/tmp/llmkit-test-skills-cmd/cwd/.agents/skills/alpha/SKILL.md",
+               "---\nname: alpha\ndescription: the alpha one\n---\n"
+               "ALPHA BODY\n");
+    write_file("/tmp/llmkit-test-skills-cmd/cwd/.agents/skills/beta.md",
+               "---\nname: beta\ndescription: >-\n  folded beta\n---\n"
+               "BETA BODY\n");
+    const char *spath = "/tmp/llmkit-test-skills-cmd/store.jsonl";
+    chdir("/tmp/llmkit-test-skills-cmd/cwd");
+    setenv("HOME", "/tmp/llmkit-test-skills-cmd/nohome", 1);
+
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"done\",\"partial\":false}"},
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    g_factory_wire = fwire_new(turns, 1);
+    {
+        /* bad pick re-asks, id pick loads, repeat by number dedupes,
+           empty cancels; a turn follows so the wire sees the block */
+        repl_opts_t o = { .store = spath, .skill_inject = true,
+                          .max_tool_rounds = -1 };
+        repl_cfg(&c, PROTO_OPENAI);
+        repl_out_t r = repl_session_opt_ft(&c, &o,
+            "/skills\nnope\nbeta\n/skills\n2\n/skills\n\nq\n",
+            strlen("/skills\nnope\nbeta\n/skills\n2\n/skills\n\nq\n"));
+        check(r.rc == EXIT_OK, "skills cmd: session exits 0");
+        check(strstr(r.ob, "skills:") != NULL,
+              "skills cmd: the catalog heading lists");
+        check(strstr(r.ob, "alpha") != NULL && strstr(r.ob, "beta") != NULL &&
+                  strstr(r.ob, "the alpha one") != NULL &&
+                  strstr(r.ob, "folded beta") != NULL,
+              "skills cmd: ids and descriptions listed");
+        check(strstr(r.ob, "no 'nope' in the list - pick again") != NULL,
+              "skills cmd: a bad pick re-asks");
+        check(strstr(r.ob, "skill loaded: beta") != NULL,
+              "skills cmd: the id pick loads");
+        check(strstr(r.ob, "(loaded)") != NULL,
+              "skills cmd: a loaded skill shows its marker");
+        check(strstr(r.ob, "skill already loaded: beta") != NULL,
+              "skills cmd: the repeat pick dedupes");
+        check(strstr(r.ob, "skill loaded: alpha") == NULL,
+              "skills cmd: the canceled pick loads nothing");
+        /* the store: the load's system record carries the block, the
+           model's turn rides on it (the replay path covers the rest) */
+        char *w = malloc(1 << 16);
+        size_t wn;
+        slurp_file(spath, w, 1 << 16);
+        wn = strlen(w);
+        check(wn > 0 && strstr(w, "<skill name=\\\"beta\\\">") != NULL &&
+                  strstr(w, "BETA BODY") != NULL,
+              "skills cmd: the store persisted the skill block");
+        free(w);
+        repl_session_free(&r);
+        call_cfg_free(&c);
+    }
+    g_factory_wire = NULL; /* the engine took it */
+
+    /* ---- plain repl: skill_inject off, the command refuses ---- */
+    {
+        repl_cfg(&c, PROTO_OPENAI);
+        g_factory_wire = fwire_new(turns, 1);
+        repl_out_t r = repl_session(&c, "/skills\n",
+                                    strlen("/skills\n"));
+        check(r.rc == EXIT_OK, "skills cmd: plain repl exits 0");
+        check(strstr(r.ob, "no skill loading in this session") != NULL,
+              "skills cmd: the plain repl refuses");
+        check(strstr(r.ob, "skills:") == NULL,
+              "skills cmd: the plain repl lists nothing");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        g_factory_wire = NULL;
+    }
+
+    /* ---- empty catalog ---- */
+    {
+        chdir("/tmp/llmkit-test-skills-cmd");
+        setenv("HOME", "/tmp/llmkit-test-skills-cmd/nohome", 1);
+        repl_opts_t o = { .skill_inject = true, .max_tool_rounds = -1 };
+        repl_cfg(&c, PROTO_OPENAI);
+        g_factory_wire = fwire_new(turns, 1);
+        repl_out_t r = repl_session_opt_ft(&c, &o, "/skills\n",
+                                           strlen("/skills\n"));
+        check(r.rc == EXIT_OK, "skills cmd: empty catalog exits 0");
+        check(strstr(r.ob, "no skills installed") != NULL,
+              "skills cmd: no skills installed reported");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        g_factory_wire = NULL;
+    }
+
+    /* restore */
+    if (oldhome) setenv("HOME", oldhome, 1);
+    else unsetenv("HOME");
+    chdir(oldcwd);
+    }
+
 /* defined later (the agent section): the opts-carrying session runner */
 static repl_out_t repl_session_opt(call_cfg_t *c, const repl_opts_t *o,
                                    const char *script, size_t sn);
@@ -11890,6 +11998,7 @@ int main(void) {
     fprintf(stderr, "selfcheck: skill inject\n");
     test_skill_inject();
     test_skill_store_roundtrip();
+    test_skills_command();
     fprintf(stderr, "selfcheck: mcp proxy\n");
     test_mcp_proxy();
     fprintf(stderr, "selfcheck: stream parity\n");

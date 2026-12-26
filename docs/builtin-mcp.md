@@ -276,6 +276,8 @@ Searches the same roots in the same order. It answers the full text of the first
 
 In `llmkit agent` (and its helper subagent) the engine intercepts a successful result: the skill text is appended to the session's system record as one `<skill name="NAME">...</skill>` text block, so it rides every later turn like `AGENTS.md`, and the tool response the model reads is just `skill loaded`. The same name is loaded once - a repeat call answers `skill loaded` without a second block. The system record is persisted in the `--store` file, so a resumed session keeps its loaded skills. The plain `llmkit repl` and the one-off `call` keep the raw text in the tool response.
 
+The user can load a skill the same way without a model turn: the session's `/skills` command lists the discovered skills (id, description, a `(loaded)` marker on the ones already in the conversation) and loads the picked one through the same path. See the agent slash commands in the README.
+
 ### now()
 
 No arguments. It answers the machine's current wall-clock date and time: iso 8601 to the second, the utc offset of that instant, and the timezone name:
