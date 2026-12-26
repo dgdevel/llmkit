@@ -1480,6 +1480,7 @@ cJSON *acp_record_to_update(const char *session_id, const cJSON *record);
    production), and one message served against a test-built state */
 extern FILE *g_acp_out;
 extern wire_t *(*g_acp_wire_factory)(struct engine *);
+extern tool_exec_fn g_acp_tool_exec;
 void *acp_test_state_new(const char *flag_line); /* NULL on a bad line */
 void acp_test_serve(void *st, const char *line); /* one ndjson line */
 void acp_test_state_free(void *st);

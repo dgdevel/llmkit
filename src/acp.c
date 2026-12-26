@@ -680,8 +680,14 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
     if (!s->e) goto fail;
     if (g_acp_wire_factory) /* the selfcheck's fake wire (seam) */
         s->e->wire_factory = g_acp_wire_factory;
+    if (g_acp_tool_exec) /* the selfcheck's fake tool exec (seam) */
+        s->e->tool_exec = g_acp_tool_exec;
     s->e->keep_mcp = true;  /* the session continues past turn endings */
     s->e->llm_retry = true; /* agent semantics: fibonacci llm retries */
+    /* agent semantics: a skills_read success loads the skill body into
+     * the system record as a <skill name> block, the model reads "skill
+     * loaded" - the same mode the interactive agent runs in */
+    s->e->skill_inject = true;
     call_cfg_t c;
     acp_call_cfg(&st->cfg, &c);
     int rc = call_compile(&c, s->e, st->exe_path);
@@ -1011,6 +1017,9 @@ FILE *g_acp_out = NULL;
 /* the wire factory seam (selfcheck): every session engine picks it up,
    a fake wire turns a turn into a scripted response without network */
 wire_t *(*g_acp_wire_factory)(struct engine *);
+/* the tool exec seam (selfcheck): every session engine picks it up, a
+   fake executor answers tool calls without a spawned mcp server */
+tool_exec_fn g_acp_tool_exec;
 
 void *acp_test_state_new(const char *flag_line) {
     acp_state_t *st = calloc(1, sizeof *st);

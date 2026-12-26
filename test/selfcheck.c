@@ -11597,9 +11597,82 @@ static void test_acp_turn(void) {
     g_acp_wire_factory = NULL;
     }
 
-/* --brave-key parses like the other value flags: accepted once (with
-   and without --bundle), rejected twice and without a value */
-static void test_acp_brave_key(void) {
+    /* --bundle full: a skills_read success loads the skill body into the
+    system record as a <skill name> block (agent parity: the acp session
+    injects like `llmkit agent`), the model reads "skill loaded" */
+    static void test_acp_skill_inject(void) {
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+              "\"arguments\":{\"name\":\"beta\"},\"id\":\"t1\"}"},
+          .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    ftool_t ftools[] = { { .tool = "skills_read",
+                           .text = "---\nname: beta\n---\nBETA BODY\n",
+                           .rc = 0 } };
+    g_ftools = (ftool_script_t){ ftools, 1, 0 };
+    g_factory_wire = fwire_new(turns, 2);
+    g_acp_wire_factory = acp_ftool_factory;
+    g_acp_tool_exec = ftool_exec;
+
+    void *st = acp_test_state_new("--openai http://x --bundle full");
+    check(st != NULL, "acp: skill inject test state builds");
+
+    char *ob = acp_serve_one(
+        st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+            "\"params\":{\"cwd\":\"/tmp/llmkit-test-agent/empty\","
+            "\"mcpServers\":[]}}");
+    char sid[80] = "";
+    {
+        const char *q = ob ? strstr(ob, "\"sessionId\":\"") : NULL;
+        if (q) {
+            q += strlen("\"sessionId\":\"");
+            size_t i = 0;
+            while (q[i] && q[i] != '"' && i + 1 < sizeof sid) {
+                sid[i] = q[i];
+                i++;
+            }
+            sid[i] = '\0';
+        }
+    }
+    free(ob);
+    check(sid[0] != '\0', "acp: skill inject session id");
+
+    char line[512];
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+             "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+             "[{\"type\":\"text\",\"text\":\"load beta\"}]}}",
+             sid);
+    ob = acp_serve_one(st, line);
+    check(ob && strstr(ob, "the answer") != NULL,
+          "acp: skill inject turn runs");
+    /* the tool_call_update carries "skill loaded", not the body */
+    check(ob && strstr(ob, "skill loaded") != NULL &&
+              strstr(ob, "BETA BODY") == NULL,
+          "acp: skills_read answers skill loaded");
+    free(ob);
+    /* the second turn's system record carries the skill block after the
+       bundled agent prompt */
+    check(strstr(g_seen_system, prompt_system_prompts_agent_nohelper) ==
+              g_seen_system,
+          "acp: the agent prompt still leads the system record");
+    check(strstr(g_seen_system,
+                 "<skill name=\"beta\">\n---\nname: beta\n---\n"
+                 "BETA BODY\n\n</skill>") != NULL,
+          "acp: the skill block rides the system record");
+
+    acp_test_state_free(st);
+    g_acp_wire_factory = NULL;
+    g_acp_tool_exec = NULL;
+    }
+
+    /* --brave-key parses like the other value flags: accepted once (with
+    and without --bundle), rejected twice and without a value */
+    static void test_acp_brave_key(void) {
     void *st = acp_test_state_new("--openai http://x --brave-key tok1");
     check(st != NULL, "acp: --brave-key parses");
     acp_test_state_free(st);
@@ -11621,6 +11694,7 @@ static void test_acp(void) {
     test_acp_dispatch();
     test_acp_turn();
     test_acp_bundle_prompt();
+    test_acp_skill_inject();
     test_acp_brave_key();
 }
 
