@@ -12393,6 +12393,23 @@ static void test_tlist_compact(void) {
         report, resume record, the resumed answer, clean end */
         int n_user = 0, n_ask = 0, n_resume = 0, n_comp = 0, n_resp = 0;
         bool tool_gone_after = false, saw_tool = false;
+        /* the records must carry the bundled texts themselves, whatever
+           the prompt says: the comparison rides the symbols, not the
+           wording (the prompts are tweaked independently of the suite) */
+        cJSON *want_ask = cJSON_CreateObject();
+        cJSON_AddStringToObject(want_ask, "type", "user");
+        cJSON *want_ask_c = cJSON_AddArrayToObject(want_ask, "content");
+        cJSON *want_ask_b = cJSON_CreateObject();
+        cJSON_AddStringToObject(want_ask_b, "type", "text");
+        cJSON_AddStringToObject(want_ask_b, "text", prompt_compaction_ask);
+        cJSON_AddItemToArray(want_ask_c, want_ask_b);
+        cJSON *want_res = cJSON_CreateObject();
+        cJSON_AddStringToObject(want_res, "type", "user");
+        cJSON *want_res_c = cJSON_AddArrayToObject(want_res, "content");
+        cJSON *want_res_b = cJSON_CreateObject();
+        cJSON_AddStringToObject(want_res_b, "type", "text");
+        cJSON_AddStringToObject(want_res_b, "text", prompt_compaction_resume);
+        cJSON_AddItemToArray(want_res_c, want_res_b);
         for (size_t i = 0; i < cap.n; i++) {
         cJSON *r = cJSON_Parse(cap.v[i]);
         if (!r) continue;
@@ -12401,9 +12418,8 @@ static void test_tlist_compact(void) {
         if (k == R_USER) {
             n_user++; /* the opening q was fed before the capture reset:
                          only the ask and the resume land here */
-            if (strstr(cap.v[i], "reached its token budget")) n_ask++;
-            if (strstr(cap.v[i], "was compacted after the token budget"))
-                n_resume++;
+            if (cJSON_Compare(r, want_ask, true)) n_ask++;
+            if (cJSON_Compare(r, want_res, true)) n_resume++;
         } else if (k == R_ERROR &&
                    !strcmp(rec_str(r, "code") ? rec_str(r, "code") : "",
                            EC_COMPACTION)) {
@@ -12413,6 +12429,8 @@ static void test_tlist_compact(void) {
         if (k == R_RESPONSE && tx && !strcmp(tx, "resumed")) n_resp++;
         cJSON_Delete(r);
         }
+        cJSON_Delete(want_ask);
+        cJSON_Delete(want_res);
         check(saw_tool, "auto compaction: the tool round ran");
         check(n_ask == 1, "auto compaction: the ask landed once");
         check(n_resume == 1, "auto compaction: the resume record landed once");

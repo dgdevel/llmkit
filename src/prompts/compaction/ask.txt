@@ -1,1 +1,3 @@
-The conversation reached its token budget: stop working now. Do not start new tasks and do not call more tools. Reply with the current state of your todo list - the items done and the items still pending - and the resources needed to complete the todo item you were working on (files, commands, urls, anything at hand). The reply is the handoff for the continuation: the conversation is compacted right after it, then you go on from there.
+Token budget reached: stop working. No tool call, no new task.
+Reply with only current todo list state and resources needed to complete the todo: files, commands, urls.
+Your reply is handoff for continuation.
