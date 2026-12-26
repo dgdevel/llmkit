@@ -591,8 +591,9 @@ static void render_user_block(repl_sink_t *s, const char *text) {
 typedef struct store_load {
     engine_t *e;
     pretty_live_t *live;
-    int rc; /* EXIT_OK until a line fails */
-} store_load_t;
+    bool system_seen; /* the store carried a system record */
+    int rc;           /* EXIT_OK until a line fails */
+    } store_load_t;
 
 static void store_load_fail(store_load_t *sc, const char *msg) {
     if (sc->rc != EXIT_OK) return;
@@ -648,18 +649,23 @@ static void store_load_line(void *ctx, char *line /*malloc'd*/) {
         }
         engine_apply_config_record(sc->e, rec);
         engine_skill_loaded_rebuild(sc->e);
+        sc->system_seen = true;
         cJSON_Delete(rec);
         return;
-    }
-    default: /* config and control records: not conversation */
+        }
+        default: /* config and control records: not conversation */
         cJSON_Delete(rec);
         return;
     }
 }
 
 /* replay a store onto out and into the engine transcript; 0 ok - a file
-   that does not exist is a fresh conversation - else the exit code */
-static int store_load(engine_t *e, FILE *out, const char *path) {
+    that does not exist is a fresh conversation - else the exit code.
+    system_seen (may be NULL) tells whether the store carried a system
+    record: the session's boot-time system is persisted only when it
+    did not, so a resumed session keeps the stored one byte for byte */
+static int store_load(engine_t *e, FILE *out, const char *path,
+                      bool *system_seen) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     pretty_live_t *live = pretty_live_new(out);
@@ -667,10 +673,11 @@ static int store_load(engine_t *e, FILE *out, const char *path) {
         fclose(f);
         return EXIT_OUT_OF_CHANNEL;
     }
-    store_load_t sc = { e, live, EXIT_OK };
+    store_load_t sc = { e, live, false, EXIT_OK };
     bool ok = jsonl_read_stream(f, store_load_line, &sc);
     fclose(f);
     int rc = sc.rc;
+    if (system_seen) *system_seen = sc.system_seen;
     if (!ok) {
         if (rc == EXIT_OK)
             store_load_fail(&sc,
@@ -1980,12 +1987,19 @@ static void headstart_show(dspy_t *d, const char *ls) {
     cJSON_Delete(resp);
 }
 
+/* the store rewrite /new and /compaction share (defined below the
+    slash commands that use it) */
+static bool store_rewrite(engine_t *e, const char *path,
+                          const char *backup_suffix);
+static void store_rewrite_fail(slash_state_t *sl, engine_t *e);
+
 /* `/new`: drop the conversation, start fresh like a boot. the model
-   keeps the session's llm (and model) and tool children - what clears
-   is the transcript and the system blocks the boot wrote (the
-   session's own system prompt, the headstart listing, AGENTS.md),
-   rebuilt from the same sources. the store keeps appending: the new
-   conversation lands in the same file, one history. */
+    keeps the session's llm (and model) and tool children - what clears
+    is the transcript and the system blocks the boot wrote (the
+    session's own system prompt, the headstart listing, AGENTS.md),
+    rebuilt from the same sources. a store that runs is rewritten whole
+    to the new system record alone (store_rewrite): append-only, the
+    replay would otherwise resurrect the dropped conversation. */
 static int slash_new(slash_state_t *sl, engine_t *e) {
     dspy_t *d = sl->d;
     tlist_clear(&e->tr);
@@ -2030,24 +2044,34 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
     }
     dspy_ensure_nl(d);
     dspy_write_str(d, "new conversation\n");
+    /* the store: the dropped conversation's bytes move to the backup,
+        the file restarts from the rebuilt system record; a failed
+        rewrite keeps the in-memory session, the exit reports it */
+    if (sl->o->store && *sl->o->store &&
+        !store_rewrite(e, sl->o->store, ".pre-new"))
+        store_rewrite_fail(sl, e);
     sl->new_marker = true; /* the next prompt reports source "new" */
     return 0;
-}
+    }
 
-/* rewrite the conversation store after an in-place compaction: the file
-   is append-only, so the compacted transcript must be written out whole
-   or the next session's replay would resurrect the dropped records.
-   the pre-compaction bytes move to `store.pre-compaction` (a previous
-   backup is overwritten), then the store is truncated and replayed from
-   the compacted transcript. returns true on success. */
-static bool compaction_rewrite_store(engine_t *e, const char *path) {
+/* rewrite the conversation store whole - the session's system record
+    (when one stands), then the transcript as it is now: the file is
+    append-only, so a transcript changed in place (/compaction's drops,
+    /new's clear) must be written out again or the next session's replay
+    would resurrect what the session dropped. the previous bytes move to
+    `path` + backup_suffix (a previous backup is overwritten), then the
+    store is truncated and rewritten. the system line rides the rewrite
+    too: a skill block loaded this session lives in the record alone.
+    returns true on success. */
+static bool store_rewrite(engine_t *e, const char *path,
+                          const char *backup_suffix) {
     repl_sink_t *s = e->emit_ctx;
     if (s->store) { /* closed first: the rewrite owns the file now */
         fclose(s->store);
         s->store = NULL;
     }
     char bak[4096];
-    snprintf(bak, sizeof bak, "%s.pre-compaction", path);
+    snprintf(bak, sizeof bak, "%s%s", path, backup_suffix);
     remove(bak);
     if (rename(path, bak) != 0) return false;
     FILE *f = fopen(path, "w");
@@ -2056,6 +2080,13 @@ static bool compaction_rewrite_store(engine_t *e, const char *path) {
         return false;
     }
     bool ok = true;
+    if (e->system) {
+        char *p = cJSON_PrintUnformatted(e->system);
+        size_t n = p ? strlen(p) : 0;
+        if (!p || fwrite(p, 1, n, f) != n || fputc('\n', f) == EOF)
+            ok = false;
+        cJSON_free(p);
+    }
     for (size_t i = 0; i < e->tr.n && ok; i++) {
         cJSON *rec = trec_record(e->tr.v[i]);
         char *p = rec ? cJSON_PrintUnformatted(rec) : NULL;
@@ -2081,13 +2112,32 @@ static bool compaction_rewrite_store(engine_t *e, const char *path) {
     /* reopened for append: the session keeps persisting from here */
     s->store = fopen(path, "a");
     return s->store != NULL;
-}
+    }
 
-/* `/compaction`: measure what each level would leave of the live
-   transcript, let the user pick one, apply it in place. the store (when
-   one runs) is rewritten whole - see compaction_rewrite_store. always
-   0: whatever happens, the session continues. */
-static int slash_compaction(slash_state_t *sl, engine_t *e) {
+    /* a failed store rewrite: the handle (if the reopen left one) closes,
+    the store is marked failed - the exit turns io_error - and the line
+    says why. the session itself continues: the transcript is intact in
+    memory, only its file fell behind */
+    static void store_rewrite_fail(slash_state_t *sl, engine_t *e) {
+    repl_sink_t *sink = e->emit_ctx;
+    if (sink->store) {
+        fclose(sink->store);
+        sink->store = NULL;
+    }
+    sink->store_fail = true;
+    char emsg[300 + 64];
+    int en = snprintf(emsg, sizeof emsg,
+                      "cannot rewrite the conversation store '%s'",
+                      sl->o->store);
+    dspy_error_line(sl->d, NULL, emsg);
+    (void)en;
+    }
+
+    /* `/compaction`: measure what each level would leave of the live
+    transcript, let the user pick one, apply it in place. the store (when
+    one runs) is rewritten whole - see store_rewrite. always
+    0: whatever happens, the session continues. */
+    static int slash_compaction(slash_state_t *sl, engine_t *e) {
     dspy_t *d = sl->d;
     dspy_ensure_nl(d);
     if (e->tr.n == 0) {
@@ -2143,24 +2193,12 @@ static int slash_compaction(slash_state_t *sl, engine_t *e) {
                       level, removed, before, after, pct);
     dspy_write(d, msg, (size_t)mn >= sizeof msg ? sizeof msg - 1 : (size_t)mn);
     /* the store: rewritten whole or the replay resurrects the dropped
-       records (compaction_rewrite_store's comment) */
+        records (store_rewrite's comment) */
     if (sl->o->store && *sl->o->store &&
-        !compaction_rewrite_store(e, sl->o->store)) {
-        repl_sink_t *sink = e->emit_ctx;
-        if (sink->store) {
-            fclose(sink->store);
-            sink->store = NULL;
-        }
-        sink->store_fail = true;
-        char emsg[300 + 64];
-        int en = snprintf(emsg, sizeof emsg,
-                          "cannot rewrite the conversation store '%s'",
-                          sl->o->store);
-        dspy_error_line(d, NULL, emsg);
-        (void)en;
-    }
+        !store_rewrite(e, sl->o->store, ".pre-compaction"))
+        store_rewrite_fail(sl, e);
     return 0;
-}
+    }
 
 /* one input line: a slash command consumed (its own result), any other
    input falls through to the prompt (1). The model picker gets the
@@ -2800,7 +2838,8 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
     if (o->store && *o->store) {
         /* an existing store replays fully - display and transcript -
            before the first prompt; either way the session appends */
-        rc = store_load(e, out, o->store);
+        bool system_seen = false;
+        rc = store_load(e, out, o->store, &system_seen);
         if (rc) goto done;
         sink.store = fopen(o->store, "a");
         if (!sink.store) {
@@ -2811,6 +2850,15 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
             rc = EXIT_IO_ERROR;
             goto done;
         }
+        /* the boot's system record (prompt, headstart, AGENTS.md, USER.md,
+           --instructions) lands in a store that carried none: the next
+           resume replays it instead of rebuilding it from the files as
+           they stand then - the system block, messages[0], stays byte
+           for byte what the model already cached. engine_apply_config_
+           record emits nothing, so the record goes out here; the sink
+           persists it and renders nothing for a system record */
+        if (!system_seen && e->system)
+            engine_emit_record(e, cJSON_Duplicate(e->system, 1));
     }
     /* the conversation plugins: spawned and initialized before the first
        prompt. the engine owns the pointer from here (engine_free tears

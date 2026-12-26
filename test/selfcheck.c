@@ -6193,7 +6193,7 @@ static void test_skill_store_roundtrip(void) {
     wn = strlen(w);
     check(wn > 0, "skill store: store file readable");
     /* the store: one system line per skill, one per load (the replayed
-       "a" is not re-persisted, the live "c" is), never a body reply */
+        "a" is not re-persisted, the live "c" is), never a body reply */
     {
         int nsys = 0, na = 0, nc = 0, nloaded = 0, ncb = 0, nxb = 0;
         char *p = w;
@@ -6556,7 +6556,183 @@ static void test_repl(void) {
               "repl: /new carries no stale blocks");
         repl_session_free(&r);
         call_cfg_free(&c);
-    }
+        }
+
+        /* ---- /new with a store: the file restarts, the old bytes back up,
+        the next resume replays the new conversation alone ---- */
+        {
+        const char *dir = "/tmp/llmkit-test-repl-new";
+        char spath[256], bpath[256];
+        snprintf(spath, sizeof spath, "%s/store.jsonl", dir);
+        snprintf(bpath, sizeof bpath, "%s/store.jsonl.pre-new", dir);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "rm -rf %s && mkdir -p %s", dir, dir);
+        check(system(cmd) == 0, "repl: /new store tmp dir");
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"one\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"two\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"three\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"four\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        repl_opts_t o = { .store = spath, .instructions = "keep me",
+                          .max_tool_rounds = -1 };
+        /* session one: the boot's system record lands, one turn */
+        g_factory_wire = fwire_new(turns, 4);
+        repl_cfg(&c, PROTO_OPENAI);
+        repl_out_t r = repl_session_opt(&c, &o, "hi\n", 3);
+        check(r.rc == EXIT_OK, "repl: /new store session one exits 0");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        /* session two: replay (one turn in the transcript), a second
+        turn, /new, a third turn on the fresh transcript */
+        g_factory_wire = fwire_new(turns, 4);
+        repl_cfg(&c, PROTO_OPENAI);
+        r = repl_session_opt(&c, &o, "more\n/new\nfresh\n",
+                             strlen("more\n/new\nfresh\n"));
+        check(r.rc == EXIT_OK, "repl: /new store session two exits 0");
+        check(g_seen_trn == 1, "repl: /new store: fresh turn sees one record");
+        check(strcmp(g_seen_user, "fresh") == 0,
+              "repl: /new store: fresh turn rides the new user record");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        /* the store: one system record (the boot's, rewritten), the
+        fresh user and its reply; the old conversation only in the
+        backup */
+        {
+            char *w = malloc(1 << 16);
+            slurp_file(spath, w, 1 << 16);
+            check(strstr(w, "keep me") != NULL,
+                  "repl: /new store: the rebuilt system rides the rewrite");
+            int nsys = 0;
+            const char *p = w;
+            while (p && *p) {
+                const char *eol = strchr(p, '\n');
+                size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                char lb[8192];
+                size_t n = len < sizeof lb - 1 ? len : sizeof lb - 1;
+                memcpy(lb, p, n);
+                lb[n] = '\0';
+                if (strstr(lb, "\"type\":\"system\"")) nsys++;
+                p = eol ? eol + 1 : NULL;
+            }
+            check(nsys == 1, "repl: /new store: one system record, rewritten");
+            check(strstr(w, "\"text\":\"fresh\"") != NULL &&
+                      strstr(w, "\"text\":\"two\"") != NULL,
+                  "repl: /new store: the new conversation persisted");
+            check(strstr(w, "\"text\":\"hi\"") == NULL &&
+                      strstr(w, "\"text\":\"more\"") == NULL,
+                  "repl: /new store: the old conversation is gone");
+            slurp_file(bpath, w, 1 << 16);
+            check(strstr(w, "\"text\":\"hi\"") != NULL &&
+                      strstr(w, "\"text\":\"more\"") != NULL &&
+                      strstr(w, "\"text\":\"one\"") != NULL,
+                  "repl: /new store: the backup keeps the old conversation");
+            free(w);
+        }
+        /* the third session replays the new conversation alone */
+        g_factory_wire = fwire_new(turns, 4);
+        repl_cfg(&c, PROTO_OPENAI);
+        r = repl_session_opt(&c, &o, "last\n", 5);
+        check(r.rc == EXIT_OK, "repl: /new store session three exits 0");
+        check(g_seen_trn == 3,
+              "repl: /new store: the resume replays user+reply+user only");
+        check(strstr(r.ob, "\nhi\n") == NULL && strstr(r.ob, "\nmore\n") == NULL,
+              "repl: /new store: the old turns never render");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        system("rm -rf /tmp/llmkit-test-repl-new");
+        }
+
+        /* ---- the boot's system record persists once, then wins over the
+        rebuilt one on resume: the system block, messages[0], stays byte
+        for byte across sessions whatever the files say by then ---- */
+        {
+        const char *dir = "/tmp/llmkit-test-repl-sysstore";
+        char spath[256];
+        snprintf(spath, sizeof spath, "%s/store.jsonl", dir);
+        char cmd[512];
+        snprintf(cmd, sizeof cmd, "rm -rf %s && mkdir -p %s", dir, dir);
+        check(system(cmd) == 0, "repl: system store tmp dir");
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"one\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"two\","
+                  "\"partial\":false}"},
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        repl_opts_t o = { .store = spath, .instructions = "instructions one",
+                          .max_tool_rounds = -1 };
+        /* session one: no store yet - the boot's system record is the
+        file's first line, the instructions ride in it */
+        g_factory_wire = fwire_new(turns, 2);
+        repl_cfg(&c, PROTO_OPENAI);
+        repl_out_t r = repl_session_opt(&c, &o, "hi\n", 3);
+        check(r.rc == EXIT_OK, "repl: system store session one exits 0");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        {
+            char *w = malloc(1 << 16);
+            slurp_file(spath, w, 1 << 16);
+            check(strncmp(w, "{\"type\":\"system\"",
+                          sizeof "{\"type\":\"system\"" - 1) == 0,
+                  "repl: system store: the system record opens the store");
+            check(strstr(w, "instructions one") != NULL,
+                  "repl: system store: the instructions ride in it");
+            free(w);
+        }
+        /* session two: the flags changed, the stored system still
+        stands - the wire sees instructions one, never two, and the
+        store gains no second system line */
+        o.instructions = "instructions two";
+        g_factory_wire = fwire_new(turns, 2);
+        repl_cfg(&c, PROTO_OPENAI);
+        r = repl_session_opt(&c, &o, "again\n", 6);
+        check(r.rc == EXIT_OK, "repl: system store session two exits 0");
+        check(strstr(g_seen_system, "instructions one") != NULL,
+              "repl: system store: the stored system wins on resume");
+        check(strstr(g_seen_system, "instructions two") == NULL,
+              "repl: system store: the rebuilt one never reaches the wire");
+        repl_session_free(&r);
+        call_cfg_free(&c);
+        {
+            char *w = malloc(1 << 16);
+            int nsys = 0;
+            const char *p;
+            slurp_file(spath, w, 1 << 16);
+            p = w;
+            while (p && *p) {
+                const char *eol = strchr(p, '\n');
+                size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                char lb[8192];
+                size_t n = len < sizeof lb - 1 ? len : sizeof lb - 1;
+                memcpy(lb, p, n);
+                lb[n] = '\0';
+                if (strstr(lb, "\"type\":\"system\"")) nsys++;
+                p = eol ? eol + 1 : NULL;
+            }
+            check(nsys == 1,
+                  "repl: system store: the resume adds no system line");
+            check(strstr(w, "instructions two") == NULL,
+                  "repl: system store: the new instructions never persist");
+            free(w);
+        }
+        system("rm -rf /tmp/llmkit-test-repl-sysstore");
+        }
 
     /* ---- /thinking: the effort ladder, pick and keep ---- */
     {
