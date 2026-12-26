@@ -8218,8 +8218,8 @@ static void test_agent(void) {
         check(r.rc == EXIT_OK, "agent: headstart session exits 0");
         {
             /* the headstart is the block after the prompt's own (which
-               is multi-line), found as the run of lines that holds the
-               listing and ends before the AGENTS.md prefix */
+                is multi-line), found as the run of lines that holds the
+                listing and ends before the AGENTS.md prefix */
             const char *ls = strstr(g_seen_system, "plain.txt");
             const char *dot = strstr(g_seen_system, ".dotdir/");
             const char *hdr =
@@ -8227,12 +8227,26 @@ static void test_agent(void) {
             const char *ag =
                 strstr(g_seen_system, "##### Content of AGENTS.md #####");
             check(ls && dot && ag && hdr && hdr < ls && ls < ag && dot < ag &&
-                      !strstr(g_seen_system, "inner.txt") &&
-                      strstr(g_seen_system, ".dotdir/ (files inside)\n"),
-                  "agent: headstart lists the working directory, dot dirs "
-                  "marked, not descended; AGENTS.md still follows");
-            /* the shell shows the listing as the files_list call it
-               stands for: request line then the reply text */
+                       !strstr(g_seen_system, "inner.txt") &&
+                       strstr(g_seen_system, ".dotdir/ (files inside)\n"),
+                   "agent: headstart lists the working directory, dot dirs "
+                   "marked, not descended; AGENTS.md still follows");
+            /* the quiet default draws no files_list call: the listing
+               rides the system record alone */
+            check(strstr(r.ob, "files_list") == NULL,
+                  "agent: headstart quiet draws no files_list call");
+        }
+        repl_session_free(&r);
+        call_cfg_free(&c);
+
+        /* --verbose: the shell shows the listing as the files_list call
+           it stands for - request line then the reply text */
+        hs.full_tools = true;
+        g_factory_wire = fwire_new(turns, 1);
+        repl_cfg(&c, PROTO_OPENAI);
+        r = repl_session_opt(&c, &hs, "hi\n", 3);
+        check(r.rc == EXIT_OK, "agent: headstart verbose session exits 0");
+        {
             const char *rq = strstr(r.ob, "files_list {\"path\":\".\","
                                           "\"regex\":\".*\"");
             check(rq && strstr(r.ob, "Content of current working directory\n") &&

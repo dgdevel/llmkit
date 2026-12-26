@@ -46,12 +46,6 @@ The `agent` command is an enhanced version of the chat designed for task complet
 ```sh
 $ llmkit agent --openai http://localhost:9931/v1 --conversation-store project.jsonl
 [00:00:00] start of conversation, current working directory provided: /home/daniele/project
-[00:00:00] tool call request files_list {"path":".","regex":".*","show_hidden_files":true}
-
-Content of current working directory
-rw- 4.3Kb ./AGENTS.md
-rw- 11Kb ./README.md
-rw- 8.2Kb ./main.c
 
 > what is the weather in Tokyo, and how does it compare to London?
 
@@ -79,7 +73,7 @@ Tokyo is currently sunny at 22 degrees, while London is overcast at 14 degrees. 
 [00:00:06] [1290 tk] response provided in 0m06s
 ```
 
-Every status line opens with the session's elapsed clock `[HH:MM:SS]`. The `[N tk]` bracket carries the token reading of the turn's last model round (input + output, the endpoint's own numbers) and shows only when usage was reported. Tool traffic collapses to a `tool call request` line per call and one `tool call output given, feeding to the model` line per reply; the standalone `[HH:MM:SS] [N tk]` line marks the model re-engaging after a tool round. The `helper` subagent mirrors its own traffic as `[helper] ...` lines. `--verbose` renders tool replies and thinking whole.
+Every status line opens with the session's elapsed clock `[HH:MM:SS]`. The `[N tk]` bracket carries the token reading of the turn's last model round (input + output, the endpoint's own numbers) and shows only when usage was reported. Tool traffic collapses to a `tool call request` line per call and one `tool call output given, feeding to the model` line per reply; the standalone `[HH:MM:SS] [N tk]` line marks the model re-engaging after a tool round. The `helper` subagent mirrors its own traffic as `[helper] ...` lines. `--verbose` renders tool replies and thinking whole, and shows the session's opening directory listing as the `files_list` call it stands for.
 
 ### Agent Slash Commands
 
@@ -135,7 +129,6 @@ A live chat interface for LLM interaction:
 
 ```sh
 $ llmkit repl --openai http://localhost:9931/v1 --mcp-proxy calc.jsonl
-[00:00:00] start of conversation, current working directory provided: /home/daniele/project
 
 > how much is 2+2?
 

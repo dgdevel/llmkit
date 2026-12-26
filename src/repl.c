@@ -1971,9 +1971,9 @@ static int slash_helper_pick(slash_state_t *sl, engine_t *e,
 }
 
 /* the headstart's display twin: the listing is a system block, not a
-   transcript tool call, but the shell shows it as the files_list call
-   it stands for - request line then reply text, brief style. display
-   only: no record reaches the engine, the store, or the transcript */
+    transcript tool call, but --verbose shows it as the files_list call
+    it stands for - request line then reply text, brief style. display
+    only: no record reaches the engine, the store, or the transcript */
 static void headstart_show(dspy_t *d, const char *ls) {
     cJSON *args = cJSON_Parse(
         "{\"path\":\".\",\"regex\":\".*\",\"show_hidden_files\":true}");
@@ -2024,7 +2024,7 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
     if (sl->o->headstart) {
         char *ls = builtin_headstart_listing();
         if (ls) {
-            headstart_show(d, ls);
+            if (sl->o->full_tools) headstart_show(d, ls);
             int rc = system_append_block(e, NULL, ls);
             free(ls);
             if (rc) return 1;
@@ -2686,10 +2686,11 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
        clean transcript; an empty banner.txt bundles as "" and shows
        nothing */
     if (tty && *banner_txt) dspy_write_str(&sink.d, banner_txt);
-    if (tty) {
+    if (tty && o->headstart) {
         /* the session's opening line, the doc sketch: what the cwd is,
            ahead of every block (the agent's headstart listing, a store
-           replay, the first prompt) */
+           replay, the first prompt). agent only: the repl feeds no
+           directory listing, the line would announce nothing */
         char ts[32] = "", cwd[4096] = "", line[4256];
         repl_elapsed_stamp(&sink, ts, sizeof ts);
         char *cwdh = NULL;
@@ -2716,7 +2717,7 @@ int repl_run_ex(const call_cfg_t *c, const repl_opts_t *o, int in_fd,
            is, the model lists on its own */
         char *ls = builtin_headstart_listing();
         if (ls) {
-            headstart_show(&sink.d, ls);
+            if (o->full_tools) headstart_show(&sink.d, ls);
             rc = system_append_block(e, cfg.system, ls);
             free(ls);
             if (rc) goto done;
