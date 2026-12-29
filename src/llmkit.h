@@ -1257,6 +1257,15 @@ int inject_agents_md(engine_t *e, const char *dir, const char *prompt_text);
    the record is new (shared with acp.c: the headstart listing) */
 int system_append_block(engine_t *e, const char *prompt_text,
                         const char *block);
+/* the conversation store primitives, shared with the acp session store
+   (repl.c): the record classes a store keeps, one record as a jsonl
+   line, a silent replay into the transcript, the whole-file rewrite
+   after an in-place transcript change */
+bool store_keeps(const cJSON *rec);
+bool store_write(FILE *f, const cJSON *rec);
+int store_load_quiet(engine_t *e, const char *path, bool *system_seen);
+bool store_rewrite_file(engine_t *e, const char *path,
+                        const char *backup_suffix, FILE **handle);
 /* inject .agents/USER.md of dir (NULL/empty = the cwd) then
    $HOME/.agents/USER.md, first found wins, as one more text block after
    prompt_text; 0 when absent or on success, exit code on failure

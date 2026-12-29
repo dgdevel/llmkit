@@ -11764,7 +11764,248 @@ static void test_acp_turn(void) {
     st = acp_test_state_new("--openai http://x --brave-key");
     check(st == NULL, "acp: missing --brave-key value is a usage error");
     acp_test_state_free(st);
-}
+    }
+
+    /* pull "sessionId":"..." out of a session/new reply */
+    static void acp_sid_of(const char *ob, char *sid, size_t sz) {
+    sid[0] = '\0';
+    const char *q = ob ? strstr(ob, "\"sessionId\":\"") : NULL;
+    if (!q) return;
+    q += strlen("\"sessionId\":\"");
+    size_t i = 0;
+    while (q[i] && q[i] != '"' && i + 1 < sz) {
+        sid[i] = q[i];
+        i++;
+    }
+    sid[i] = '\0';
+    }
+
+    /* --session-store: the session persists as <dir>/<id>.jsonl, the
+    banner advertises loadSession, session/load rebuilds the engine from
+    the file and replays the conversation as session/update
+    notifications, the next prompt carries the reloaded history. close
+    drops the slot (idempotent), resume answers a live session only */
+    static void test_acp_session_store(void) {
+    const char *dir = "/tmp/llmkit-test-acp-store";
+    char line[1024];
+    system("rm -rf /tmp/llmkit-test-acp-store");
+    check(system("mkdir -p /tmp/llmkit-test-acp-store") == 0,
+          "acp store: dir made");
+    char sid[80] = "";
+    char path[512];
+
+    /* no store flag: loadSession stays false */
+    {
+        void *st = acp_test_state_new("--openai http://x");
+        check(st != NULL, "acp store: plain state builds");
+        char *ob = acp_serve_one(
+            st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                "\"params\":{\"protocolVersion\":1}}");
+        check(ob && strstr(ob, "\"loadSession\":false") != NULL,
+              "acp store: no store, loadSession false");
+        free(ob);
+        acp_test_state_free(st);
+    }
+
+    /* phase 1: new + one turn with a tool round */
+    {
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"tool_request\",\"tool\":\"skills_read\","
+                  "\"arguments\":{\"name\":\"beta\"},\"id\":\"t1\"}"},
+              .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        ftool_t ftools[] = { { .tool = "skills_read",
+                                .text = "---\nname: beta\n---\nBETA BODY\n",
+                                .rc = 0 } };
+        g_ftools = (ftool_script_t){ ftools, 1, 0 };
+        g_factory_wire = fwire_new(turns, 2);
+        g_acp_wire_factory = acp_ftool_factory;
+        g_acp_tool_exec = ftool_exec;
+
+        void *st = acp_test_state_new(
+            "--openai http://x --bundle full --session-store /tmp/llmkit-test-acp-store");
+        check(st != NULL, "acp store: phase 1 state builds");
+        char *ob = acp_serve_one(
+            st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+                "\"params\":{\"protocolVersion\":1}}");
+        check(ob && strstr(ob, "\"loadSession\":true") != NULL &&
+                  strstr(ob, "\"close\":{}") != NULL &&
+                  strstr(ob, "\"resume\":{}") != NULL,
+              "acp store: banner advertises loadSession, resume, close");
+        free(ob);
+        ob = acp_serve_one(
+            st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\","
+                "\"params\":{\"cwd\":\"/tmp/llmkit-test-agent/empty\","
+                "\"mcpServers\":[]}}");
+        acp_sid_of(ob, sid, sizeof sid);
+        free(ob);
+        check(sid[0] != '\0', "acp store: phase 1 session id");
+        snprintf(path, sizeof path, "/tmp/llmkit-test-acp-store/%s.jsonl",
+                 sid);
+        /* the boot's system record landed in the store before the first
+           prompt (the next load replays it byte for byte) */
+        {
+            char got[8192];
+            slurp_file(path, got, sizeof got);
+            check(strstr(got, "\"type\":\"system\"") != NULL,
+                  "acp store: the system record rides the store at boot");
+        }
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\","
+                 "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+                 "[{\"type\":\"text\",\"text\":\"load beta\"}]}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "the answer") != NULL,
+              "acp store: phase 1 turn runs");
+        free(ob);
+        /* the store carries the user record, the tool traffic and the
+           final text - partials included, the transcript's own order */
+        {
+            char got[16384];
+            slurp_file(path, got, sizeof got);
+            const char *u = strstr(got, "\"load beta\"");
+            const char *tr = strstr(got, "\"tool\":\"skills_read\"");
+            const char *a = strstr(got, "the answer");
+            check(u && tr && a && u < tr && tr < a,
+                  "acp store: user, tool request and answer persisted in order");
+        }
+        acp_test_state_free(st); /* process "restart": everything in memory gone */
+        g_acp_wire_factory = NULL;
+        g_acp_tool_exec = NULL;
+    }
+
+    /* phase 2: load the session from the file, replay, continue */
+    {
+        fturn_t turns[] = {
+            { .recs = (const char *[]){
+                  "{\"type\":\"response\",\"text\":\"second answer\",\"partial\":false}" },
+              .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+        };
+        g_factory_wire = fwire_new(turns, 1);
+        g_acp_wire_factory = acp_ftool_factory;
+
+        void *st = acp_test_state_new(
+            "--openai http://x --bundle full --session-store /tmp/llmkit-test-acp-store");
+        check(st != NULL, "acp store: phase 2 state builds");
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/load\","
+                 "\"params\":{\"sessionId\":\"%s\","
+                 "\"cwd\":\"/tmp/llmkit-test-agent/empty\","
+                 "\"mcpServers\":[]}}",
+                 sid);
+        char *ob = acp_serve_one(st, line);
+        check(ob != NULL, "acp store: load answers");
+        /* the replay: the user chunk, the tool call pair, the answer
+           chunk, then the {} result - in that order, nothing else */
+        {
+            const char *umc = strstr(ob, "user_message_chunk");
+            const char *tc = strstr(ob, "\"tool_call\"");
+            const char *tcu = strstr(ob, "tool_call_update");
+            const char *amc = strstr(ob, "agent_message_chunk");
+            const char *res = strstr(ob, "\"result\":{}");
+            check(umc && strstr(umc, "load beta") != NULL &&
+                      strstr(amc, "the answer") != NULL,
+                  "acp store: load replays the user and answer chunks");
+            check(tc && tcu && umc < tc && tc < tcu && tcu < amc && amc < res,
+                  "acp store: replay order: user, tool_call, "
+                  "tool_call_update, answer, result");
+            check(strstr(ob, "BETA BODY") == NULL,
+                  "acp store: replay carries the skill tool reply, not the body");
+        }
+        free(ob);
+        /* the reloaded system record wins byte for byte: the skill
+           block from phase 1 rides it, the boot's rebuilt one did not
+           replace it */
+        check(strstr(g_seen_system, "<skill name=\"beta\">") != NULL,
+              "acp store: the stored system record (skill block) reloads");
+        /* a fresh prompt on the loaded session: the wire sees the full
+           history - the earlier user text and the tool round */
+        g_seen_trn = 0;
+        g_seen_user[0] = '\0';
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+                 "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+                 "[{\"type\":\"text\",\"text\":\"continue\"}]}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "second answer") != NULL,
+              "acp store: the loaded session takes a new prompt");
+        free(ob);
+        check(g_seen_trn >= 4, "acp store: the new turn sees the reloaded history");
+        check(strstr(g_seen_user, "continue") != NULL,
+              "acp store: the new user record is the transcript's last");
+
+        /* resume: the session is live now */
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/resume\","
+                 "\"params\":{\"sessionId\":\"%s\"}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "\"result\":{}") != NULL,
+              "acp store: resume answers {} on a live session");
+        free(ob);
+        /* close: idempotent, the slot is gone afterwards */
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/close\","
+                 "\"params\":{\"sessionId\":\"%s\"}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "\"result\":{}") != NULL,
+              "acp store: close answers {}");
+        free(ob);
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/close\","
+                 "\"params\":{\"sessionId\":\"%s\"}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "\"result\":{}") != NULL,
+              "acp store: close is idempotent");
+        free(ob);
+        /* the closed session is unknown to resume */
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/resume\","
+                 "\"params\":{\"sessionId\":\"%s\"}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "-32002") != NULL,
+              "acp store: resume of a closed session is -32002");
+        free(ob);
+        acp_test_state_free(st);
+        g_acp_wire_factory = NULL;
+    }
+
+    /* load of an id the store never knew: -32002 (the protocol's
+       unknown-session code), never a silent fresh session */
+    {
+        void *st = acp_test_state_new(
+            "--openai http://x --session-store /tmp/llmkit-test-acp-store");
+        check(st != NULL, "acp store: phase 3 state builds");
+        char *ob = acp_serve_one(
+            st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/load\","
+                "\"params\":{\"sessionId\":\"deadbeef00000000\",\"mcpServers\":[]}}");
+        check(ob && strstr(ob, "-32002") != NULL,
+              "acp store: load of an unknown id is -32002");
+        free(ob);
+        /* a non-hex id never reaches the filesystem: -32602 */
+        ob = acp_serve_one(
+            st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\","
+                "\"params\":{\"sessionId\":\"..%2f..%2fetc\",\"mcpServers\":[]}}");
+        check(ob && strstr(ob, "-32602") != NULL,
+              "acp store: a non-hex session id is -32602");
+        free(ob);
+        acp_test_state_free(st);
+        }
+
+    system("rm -rf /tmp/llmkit-test-acp-store");
+    g_ftools.v = NULL;
+    g_ftools.n = 0;
+    g_ftools.pos = 0;
+    }
 
 static void test_acp(void) {
     test_acp_translation();
@@ -11774,7 +12015,8 @@ static void test_acp(void) {
     test_acp_skill_inject();
     test_acp_headstart();
     test_acp_brave_key();
-}
+    test_acp_session_store();
+    }
 
 /* ================= mdterm ================= */
 

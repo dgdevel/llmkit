@@ -22,6 +22,7 @@
 #include "llmkit.h"
 #include "prompts.gen.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,15 +46,17 @@ typedef struct acp_cfg {
     size_t nproxies, capproxies;
     int bundle;                            /* ACP_BUNDLE_* */
     char *brave_key;                       /* owned, NULL = duckduckgo */
-} acp_cfg_t;
+    char *session_store;                   /* owned dir, NULL = no persistence */
+    } acp_cfg_t;
 
-static void acp_cfg_free(acp_cfg_t *c) {
+    static void acp_cfg_free(acp_cfg_t *c) {
     free(c->api_base);
     free(c->key);
     free(c->model);
     free(c->reasoning_effort);
     free(c->system);
     free(c->brave_key);
+    free(c->session_store);
     for (size_t i = 0; i < c->nhdrs; i++) {
         free(c->hdr_names[i]);
         free(c->hdr_values[i]);
@@ -132,7 +135,7 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
     c->bundle = ACP_BUNDLE_NONE;
     bool have_base = false, have_key = false, have_model = false,
          have_system = false, have_effort = false, have_mt = false,
-         have_bundle = false, have_brave = false;
+         have_bundle = false, have_brave = false, have_store = false;
 
     for (int i = 0; i < argc; i++) {
         const char *a = argv[i];
@@ -150,7 +153,8 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                    !strcmp(a, "--max-tokens") ||
                    !strcmp(a, "--system-prompt") || !strcmp(a, "--header") ||
                    !strcmp(a, "--mcp-proxy") || !strcmp(a, "--bundle") ||
-                   !strcmp(a, "--brave-key")) {
+                   !strcmp(a, "--brave-key") ||
+                   !strcmp(a, "--session-store")) {
             if (i + 1 >= argc) {
                 usage_err(err, errsz, "missing value for %s", a);
                 goto fail;
@@ -189,6 +193,10 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                     goto fail;
             } else if (!strcmp(a, "--brave-key")) {
                 if (set_str_once(a, v, &c->brave_key, &have_brave, err,
+                                 errsz))
+                    goto fail;
+            } else if (!strcmp(a, "--session-store")) {
+                if (set_str_once(a, v, &c->session_store, &have_store, err,
                                  errsz))
                     goto fail;
             } else if (!strcmp(a, "--header")) {
@@ -313,6 +321,9 @@ typedef struct acp_session {
     char *cwd;       /* owned, the session's workspace; NULL = inherit */
     char deepwiki_cfg[512]; /* the deepwiki proxy's temp config path */
     bool running;    /* a session/prompt turn is executing */
+    char store_path[4096]; /* <session_store>/<id>.jsonl, "" = none */
+    FILE *store;     /* the store's append handle; NULL = none/failed */
+    bool store_fail; /* a write failed: persistence stopped, the log said */
 } acp_session_t;
 
 typedef struct acp_state {
@@ -366,9 +377,14 @@ static acp_session_t *acp_session_find(acp_state_t *st, const char *id) {
     return NULL;
 }
 
+/* the engine's on_compacted callback: defined below the load handler,
+   named here for acp_store_arm */
+static void acp_store_compacted(void *ctx, engine_t *e);
+
 static void acp_session_free(acp_session_t *s) {
     free(s->id);
     free(s->cwd);
+    if (s->store) fclose(s->store);
     if (s->e) {
         /* no reader queue ever attached to the engine itself: the acp
            reader serves the protocol stream, not the engine's inq */
@@ -376,6 +392,15 @@ static void acp_session_free(acp_session_t *s) {
     }
     repl_deepwiki_cleanup(s->deepwiki_cfg);
     memset(s, 0, sizeof *s);
+}
+
+/* drop one session from the table, keeping the others' order */
+static void acp_session_remove(acp_state_t *st, acp_session_t *s) {
+    acp_session_free(s);
+    size_t i = (size_t)(s - st->sessions);
+    memmove(st->sessions + i, st->sessions + i + 1,
+            (st->nsessions - i - 1) * sizeof *st->sessions);
+    st->nsessions--;
 }
 
 static void acp_state_free(acp_state_t *st) {
@@ -484,14 +509,66 @@ static cJSON *acp_text_block(const char *text) {
     return c;
 }
 
+/* the session store's write side: every kept record appends as one jsonl
+   line (the repl's store_persist rule). a write failure stops the
+   persistence for the rest of the session - the transcript is intact in
+   memory, the conversation goes on, the log says it once */
+static void acp_session_persist(acp_session_t *s, const cJSON *rec) {
+    if (!s->store || s->store_fail || !store_keeps(rec)) return;
+    if (!store_write(s->store, rec) || fflush(s->store) != 0) {
+        s->store_fail = true;
+        fprintf(stderr,
+                "llmkit acp: session store '%s' write failed: persistence "
+                "stopped for this session\n",
+                s->store_path);
+    }
+}
+
+/* open the session's store for append: <dir>/<id>.jsonl. a running
+   session/store dir that cannot hold the file fails the session (the
+   flag asked for persistence, a silent degraded mode would lose the
+   conversation). returns 0, else the exit code */
+static int acp_store_open(acp_state_t *st, acp_session_t *s) {
+    if (!st->cfg.session_store || !*st->cfg.session_store) return 0;
+    if (snprintf(s->store_path, sizeof s->store_path, "%s/%s.jsonl",
+                 st->cfg.session_store, s->id) >= (int)sizeof s->store_path)
+        return EXIT_OUT_OF_CHANNEL;
+    s->store = fopen(s->store_path, "a");
+    if (!s->store) {
+        fprintf(stderr, "llmkit acp: cannot open the session store '%s': "
+                        "%s\n",
+                s->store_path, strerror(errno));
+        return EXIT_IO_ERROR;
+    }
+    return 0;
+}
+
 cJSON *acp_record_to_update(const char *session_id, const cJSON *record) {
     if (!record) return NULL;
     int k = rec_classify(record);
-    if (k != R_RESPONSE && k != R_THINKING && k != R_TOOL_REQUEST &&
-        k != R_TOOL_RESPONSE)
+    if (k != R_USER && k != R_RESPONSE && k != R_THINKING &&
+        k != R_TOOL_REQUEST && k != R_TOOL_RESPONSE)
         return NULL; /* config, control, errors: not session updates */
     cJSON *u = cJSON_CreateObject();
-    if (k == R_RESPONSE || k == R_THINKING) {
+    if (k == R_USER) {
+        /* replay only (session/load): the history's user record as one
+           message chunk. live prompts carry their own text already, the
+           sink never sees the user record (tlist_ingest before the turn) */
+        cJSON_AddStringToObject(u, "sessionUpdate", "user_message_chunk");
+        buf_t text;
+        buf_init(&text);
+        const cJSON *content =
+            cJSON_GetObjectItemCaseSensitive(record, "content");
+        if (cJSON_IsArray(content))
+            for (const cJSON *b = content->child; b; b = b->next)
+                if (rec_str(b, "type") && !strcmp(rec_str(b, "type"), "text") &&
+                    rec_str(b, "text")) {
+                    if (text.len) buf_append_byte(&text, '\n');
+                    buf_append_str(&text, rec_str(b, "text"));
+                }
+        cJSON_AddItemToObject(u, "content", acp_text_block(text.data));
+        buf_free(&text);
+    } else if (k == R_RESPONSE || k == R_THINKING) {
         /* partial and final alike: acp streams the chunks as they
            arrive, the client concatenates; the final record's empty
            remainder still goes out (the stream's own close) */
@@ -552,24 +629,32 @@ cJSON *acp_record_to_update(const char *session_id, const cJSON *record) {
 
 /* the engine sink: translate one emitted record and ship it. the sink
    OWNS the record (every llmkit sink consumes it) */
-static void acp_sink_fn(void *ctx, cJSON *record) {
-    acp_session_t *s = ctx;
-    cJSON *n = acp_record_to_update(s ? s->id : NULL, record);
-    if (n) acp_send(n);
-    cJSON_Delete(record);
-}
+   static void acp_sink_fn(void *ctx, cJSON *record) {
+   acp_session_t *s = ctx;
+   if (s) acp_session_persist(s, record);
+   cJSON *n = acp_record_to_update(s ? s->id : NULL, record);
+   if (n) acp_send(n);
+   cJSON_Delete(record);
+   }
 
 /* ================= method handlers ================= */
 
-/* {"protocolVersion":1, agentCapabilities:{loadSession:false,
-   promptCapabilities:all false}, authMethods:[]} - the fixed banner
-   (plan: message loop) */
-static int acp_handle_initialize(const cJSON *params, cJSON **result_out) {
+/* {"protocolVersion":1, agentCapabilities:{loadSession, promptCapabilities:
+    all false, sessionCapabilities:{resume,close}}, authMethods:[]} - the
+    banner (plan: message loop). loadSession rides only with
+    --session-store: without a store there is nothing to load */
+static int acp_handle_initialize(acp_state_t *st, const cJSON *params,
+                                 cJSON **result_out) {
     (void)params; /* the client's version is echoed below: only 1 exists */
     cJSON *res = cJSON_CreateObject();
     cJSON_AddNumberToObject(res, "protocolVersion", 1);
     cJSON *caps = cJSON_CreateObject();
-    cJSON_AddBoolToObject(caps, "loadSession", false);
+    cJSON_AddBoolToObject(caps, "loadSession",
+                          st->cfg.session_store && *st->cfg.session_store);
+    cJSON *sc = cJSON_CreateObject();
+    cJSON_AddItemToObject(sc, "resume", cJSON_CreateObject());
+    cJSON_AddItemToObject(sc, "close", cJSON_CreateObject());
+    cJSON_AddItemToObject(caps, "sessionCapabilities", sc);
     cJSON *pc = cJSON_CreateObject();
     cJSON_AddBoolToObject(pc, "image", false);
     cJSON_AddBoolToObject(pc, "audio", false);
@@ -649,34 +734,13 @@ static int acp_session_bundle(acp_state_t *st, acp_session_t *s,
     return rc;
 }
 
-/* {cwd, mcpServers[]} -> {sessionId, modes:[]}: the engine bridge.
-   everything a session needs is built here, once - the flags' llm and
-   options first, then the bundle's prompt and servers */
-static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
-                                  cJSON **result_out) {
-    /* the workspace is carried on the session, never a parent chdir:
-     * zed reuses this one process across conversations and their cwds
-     * may differ, so the only process-global state left is none - the
-     * builtin child spawns with its own --cwd (acp_session_bundle) and
-     * the AGENTS.md read takes the explicit dir */
-    const char *cwd = rec_str(params, "cwd");
-    if (cwd && !*cwd) cwd = NULL; /* empty = inherit, same as absent */
-    const cJSON *mcp = cJSON_GetObjectItemCaseSensitive(params, "mcpServers");
-    if (cJSON_IsArray(mcp) && mcp->child)
-        fprintf(stderr,
-                "llmkit acp: session/new mcpServers ignored (attach "
-                "servers with --mcp-proxy instead)\n");
-    acp_session_t *s = acp_session_new(st);
-    if (!s) {
-        *result_out = NULL;
-        return -1;
-    }
-    if (cwd) {
-        s->cwd = strdup(cwd);
-        if (!s->cwd) goto fail;
-    }
+/* build a session's engine from the flags and the bundle: the llm and
+   options records first, then the bundle's prompt and servers, then the
+   headstart listing, AGENTS.md and USER.md. s->id, s->cwd and s->e must
+   stand. returns 0, else the exit code */
+static int acp_session_build(acp_state_t *st, acp_session_t *s) {
     s->e = engine_new(acp_sink_fn, s);
-    if (!s->e) goto fail;
+    if (!s->e) return -1;
     if (g_acp_wire_factory) /* the selfcheck's fake wire (seam) */
         s->e->wire_factory = g_acp_wire_factory;
     if (g_acp_tool_exec) /* the selfcheck's fake tool exec (seam) */
@@ -712,20 +776,64 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
             free(ls);
             if (rc == 0) c.system = NULL; /* carried: AGENTS.md appends */
         }
-    }
-    if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE) {
-        /* AGENTS.md rides after the prompt - read from the session's
+        if (rc == 0) {
+            /* AGENTS.md rides after the prompt - read from the session's
            own workspace dir, never a process-global cwd */
-        rc = inject_agents_md(s->e, s->cwd, c.system);
+            rc = inject_agents_md(s->e, s->cwd, c.system);
+        }
+        if (rc == 0) {
+            /* USER.md rides after AGENTS.md - same workspace rule */
+            rc = inject_user_md(s->e, s->cwd, NULL);
+        }
     }
-    if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE) {
-        /* USER.md rides after AGENTS.md - same workspace rule */
-        rc = inject_user_md(s->e, s->cwd, NULL);
+    return rc;
+}
+
+/* the store after a session/build or a load: the compaction callback
+   (the transcript changed in place, the append-only file rewrites whole)
+   and the boot's system record when the store carried none */
+static void acp_store_arm(acp_session_t *s, bool system_seen) {
+    if (!s->store) return;
+    s->e->on_compacted_ctx = s;
+    s->e->on_compacted = acp_store_compacted;
+    if (!system_seen && s->e->system)
+        acp_session_persist(s, s->e->system);
+}
+
+/* {cwd, mcpServers[]} -> {sessionId, modes:[]}: the engine bridge.
+   everything a session needs is built here, once - the flags' llm and
+   options first, then the bundle's prompt and servers */
+static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
+                                  cJSON **result_out) {
+    /* the workspace is carried on the session, never a parent chdir:
+     * zed reuses this one process across conversations and their cwds
+     * may differ, so the only process-global state left is none - the
+     * builtin child spawns with its own --cwd (acp_session_bundle) and
+     * the AGENTS.md read takes the explicit dir */
+    const char *cwd = rec_str(params, "cwd");
+    if (cwd && !*cwd) cwd = NULL; /* empty = inherit, same as absent */
+    const cJSON *mcp = cJSON_GetObjectItemCaseSensitive(params, "mcpServers");
+    if (cJSON_IsArray(mcp) && mcp->child)
+        fprintf(stderr,
+                "llmkit acp: session/new mcpServers ignored (attach "
+                "servers with --mcp-proxy instead)\n");
+    acp_session_t *s = acp_session_new(st);
+    if (!s) {
+        *result_out = NULL;
+        return -1;
     }
+    if (cwd) {
+        s->cwd = strdup(cwd);
+        if (!s->cwd) goto fail;
+    }
+    /* the store opens before the build: the boot's system record lands
+       in it through the sink (acp_session_persist) */
+    int rc = acp_store_open(st, s);
+    if (rc == 0) rc = acp_session_build(st, s);
+    if (rc == 0) acp_store_arm(s, false);
     if (rc) {
     fail:
-        acp_session_free(s);
-        st->nsessions--; /* the failed slot never existed for the client */
+        acp_session_remove(st, s); /* the failed slot never existed */
         *result_out = NULL;
         return -1;
     }
@@ -733,6 +841,153 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
     cJSON_AddStringToObject(res, "sessionId", s->id);
     cJSON_AddItemToObject(res, "modes", cJSON_CreateArray());
     *result_out = res;
+    return 0;
+}
+
+/* the engine's on_compacted callback (ctx = the session): the automatic
+   compaction changed the transcript in place, the append-only store
+   rewrites whole or the next load resurrects the dropped records. a
+   failed rewrite closes the handle and marks the store failed - the
+   session continues on the in-memory transcript */
+static void acp_store_compacted(void *ctx, engine_t *e) {
+    acp_session_t *s = ctx;
+    if (!s || e != s->e || !s->store) return;
+    if (!store_rewrite_file(e, s->store_path, ".pre-auto-compaction",
+                            &s->store)) {
+        if (s->store) {
+            fclose(s->store);
+            s->store = NULL;
+        }
+        s->store_fail = true;
+        fprintf(stderr,
+                "llmkit acp: cannot rewrite the session store '%s' after "
+                "the automatic compaction: persistence stopped for this "
+                "session\n",
+                s->store_path);
+    }
+}
+
+/* a session slot with a caller-chosen id (the load path: the id names
+   the store file). NULL on oom */
+static acp_session_t *acp_session_new_id(acp_state_t *st, const char *id) {
+    acp_session_t *s = acp_session_new(st); /* the id lands below */
+    if (!s) return NULL;
+    free(s->id);
+    s->id = strdup(id);
+    if (!s->id) {
+        /* the half-built slot never existed: acp_session_new left it
+           zeroed past the id, acp_session_free tolerates that */
+        acp_session_remove(st, s);
+        return NULL;
+    }
+    return s;
+}
+
+/* {sessionId, cwd?, mcpServers[]?} -> {}: load a stored session, replay
+   the conversation as session/update notifications, answer {} once the
+   last update went out. a session id already live in this process is
+   replaced (freed, rebuilt from the file). the load's cwd drives the
+   tools only: the stored system record wins byte for byte (the repl's
+   resume rule), so the client's cwd change never rewrites the prompt */
+static int acp_handle_session_load(acp_state_t *st, const cJSON *params,
+                                   cJSON **result_out) {
+    const char *id = rec_str(params, "sessionId");
+    /* the id names the store file: hex only, no traversal through the
+       store dir (a client-supplied id never walks the filesystem) */
+    if (!id || !*id) {
+        *result_out = NULL;
+        return -2;
+    }
+    for (const char *p = id; *p; p++)
+        if (!isxdigit((unsigned char)*p)) {
+            *result_out = NULL;
+            return -2;
+        }
+    /* the store file must exist: a load of an id the store never knew
+       answers the protocol's unknown-session error, not a silent fresh
+       session - the client would believe its history was replayed. the
+       probe rides ahead of the replace: a failed load leaves a live
+       session untouched */
+    char spath[4096];
+    if (!st->cfg.session_store || !*st->cfg.session_store ||
+        snprintf(spath, sizeof spath, "%s/%s.jsonl",
+                 st->cfg.session_store, id) >= (int)sizeof spath)
+        return -6;
+    FILE *probe = fopen(spath, "r");
+    if (!probe) return -6;
+    fclose(probe);
+    acp_session_t *live = acp_session_find(st, id);
+    if (live) { /* replace: the old engine and store handle go */
+        acp_session_remove(st, live);
+    }
+    acp_session_t *s = acp_session_new_id(st, id);
+    if (!s) {
+        *result_out = NULL;
+        return -1;
+    }
+    const char *cwd = rec_str(params, "cwd");
+    if (cwd && !*cwd) cwd = NULL;
+    if (cwd) {
+        s->cwd = strdup(cwd);
+        if (!s->cwd) goto fail;
+    }
+    /* the store opens for append first: a load of a session the file
+       never knew still gets a store, the conversation continues there */
+    int rc = acp_store_open(st, s);
+    if (rc == 0) rc = acp_session_build(st, s);
+    if (rc == 0) {
+        bool system_seen = false;
+        rc = store_load_quiet(s->e, s->store_path, &system_seen);
+        if (rc == 0) acp_store_arm(s, system_seen);
+    }
+    if (rc) {
+    fail:
+        acp_session_remove(st, s);
+        *result_out = NULL;
+        return -1;
+    }
+    /* the replay: the whole transcript as session/update notifications,
+       in order, before the {} answer */
+    for (size_t i = 0; i < s->e->tr.n; i++) {
+        cJSON *rec = trec_record(s->e->tr.v[i]);
+        if (!rec) continue;
+        cJSON *n = acp_record_to_update(s->id, rec);
+        if (n) acp_send(n);
+        cJSON_Delete(rec);
+    }
+    *result_out = cJSON_CreateObject();
+    return 0;
+}
+
+/* session/resume {sessionId}: a live session answers {} at once, no
+   replay (the client still holds the history). an id this process never
+   saw is unknown - the protocol's -32002 */
+static int acp_handle_session_resume(acp_state_t *st, const cJSON *params,
+                                     cJSON **result_out) {
+    acp_session_t *s = acp_session_find(st, rec_str(params, "sessionId"));
+    if (!s) {
+        *result_out = NULL;
+        return -6;
+    }
+    *result_out = cJSON_CreateObject();
+    return 0;
+}
+
+/* session/close {sessionId}: cancel a running turn (the stop flag, the
+   cancel path's own), free the engine and drop the slot. idempotent: an
+   unknown id answers {} too */
+static int acp_handle_session_close(acp_state_t *st, const cJSON *params,
+                                    cJSON **result_out) {
+    acp_session_t *s = acp_session_find(st, rec_str(params, "sessionId"));
+    if (s) {
+        if (s->running) {
+            fprintf(stderr,
+                    "llmkit acp: session/close: stopping the turn\n");
+            g_stop_flag = 1;
+        }
+        acp_session_remove(st, s);
+    }
+    *result_out = cJSON_CreateObject();
     return 0;
 }
 
@@ -818,6 +1073,9 @@ static int acp_handle_session_prompt(acp_state_t *st, const cJSON *params,
         return -1;
     }
     tlist_ingest(&s->e->tr, user); /* the turn's user record, repl rule */
+    /* the store: the user record rides it too (the sink never sees it -
+       the repl's loop persists it the same way) */
+    acp_session_persist(s, user);
     cJSON_Delete(user);
     s->running = true;
     int rc = engine_start(s->e);
@@ -875,9 +1133,15 @@ static void acp_serve_message(acp_state_t *st, cJSON *msg) {
     int rc = 0;
     cJSON *result = NULL;
     if (!strcmp(m, "initialize")) {
-        rc = acp_handle_initialize(params_own, &result);
+        rc = acp_handle_initialize(st, params_own, &result);
     } else if (!strcmp(m, "session/new")) {
         rc = acp_handle_session_new(st, params_own, &result);
+    } else if (!strcmp(m, "session/load")) {
+        rc = acp_handle_session_load(st, params_own, &result);
+    } else if (!strcmp(m, "session/resume")) {
+        rc = acp_handle_session_resume(st, params_own, &result);
+    } else if (!strcmp(m, "session/close")) {
+        rc = acp_handle_session_close(st, params_own, &result);
     } else if (!strcmp(m, "session/prompt")) {
         rc = acp_handle_session_prompt(st, params_own, &result);
     } else if (!strcmp(m, "session/cancel")) {
@@ -912,6 +1176,10 @@ static void acp_serve_message(acp_state_t *st, cJSON *msg) {
     if (rc == -5) {
         acp_send_error(idc, -32602,
                        "invalid params: prompt blocks must be text");
+        return;
+    }
+    if (rc == -6) { /* the protocol's unknown-session code */
+        acp_send_error(idc, -32002, "session not found");
         return;
     }
     if (rc == -1) { /* unknown method (JSON-RPC 2.0 sec.5.1) */
@@ -1091,14 +1359,18 @@ static void acp_usage(FILE *out) {
           "              [--header <name=value>]...\n"
           "              [--mcp-proxy <config>]... "
           "[--bundle full|read-only]\n"
-          "              [--brave-key <token>]\n"
+          "              [--brave-key <token>] "
+          "[--session-store <dir>]\n"
           "\n"
           "       an agent client protocol server on stdio: ndjson\n"
           "       json-rpc in, ndjson json-rpc out, one session per\n"
           "       session/new; --bundle attaches the agent toolset\n"
           "       (builtin mcp + deepwiki), read-only without the\n"
           "       file-writing tools; --brave-key makes the bundled\n"
-          "       web_search use brave's api instead of duckduckgo\n",
+          "       web_search use brave's api instead of duckduckgo;\n"
+          "       --session-store persists each session as\n"
+          "       <dir>/<sessionId>.jsonl and advertises loadSession\n"
+          "       (session/load replays the stored conversation)\n",
           out);
 }
 

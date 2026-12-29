@@ -18,7 +18,7 @@ This document gives context and instructions for agents that work on the `llmkit
     - `agent.c`: the agent-as-tool runner (`llmkit agent-as-tool`). The `llmkit agent` chat lives in `repl.c`.
     - `wire_openai.c`, `wire_anthropic.c`: the LLM provider wire clients (chat completions, responses, anthropic).
     - `llmproxy.c`: `llmkit proxy`, a plain-http endpoint that forwards to one upstream LLM.
-    - `acp.c`: `llmkit acp`, the agent client protocol server on stdio (Zed et al): ndjson json-rpc, one engine per session, the `--bundle` agent package (no-helper agent prompt, headstart listing of the session cwd, AGENTS.md/USER.md, builtin mcp + deepwiki, skill inject).
+    - `acp.c`: `llmkit acp`, the agent client protocol server on stdio (Zed et al): ndjson json-rpc, one engine per session, the `--bundle` agent package (no-helper agent prompt, headstart listing of the session cwd, AGENTS.md/USER.md, builtin mcp + deepwiki, skill inject), and `--session-store <dir>`: each session persists as `<dir>/<id>.jsonl` through the repl's conversation store primitives, `session/load` replays the stored conversation, `session/close` and `session/resume` complete the lifecycle.
     - `mcp.c`: the MCP client protocol implementation.
     - `proxy.c`: the `llmkit mcp-proxy` configuration pipeline and the stdio server.
     - `builtin.c` + `builtin/`: the `llmkit builtin-mcp` server. `builtin.c`
@@ -53,6 +53,10 @@ make
 Run the self-check test suite.
 ```bash
 make check
+```
+Same with valgrind:
+```bash
+make check-vg
 ```
 
 ## Development Guidelines

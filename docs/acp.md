@@ -14,6 +14,7 @@ usage: llmkit acp (--anthropic|--openai|--openai-responses) <api_base>
               [--reasoning-effort <value>] [--system-prompt <text>]
               [--header <name=value>]...
               [--mcp-proxy <config>]... [--bundle full|read-only]
+              [--brave-key <token>] [--session-store <dir>]
 ```
 
 The flags match `llmkit call`: one protocol flag names the endpoint's
@@ -23,16 +24,44 @@ wire, `<api_base>` is the positional upstream base URL.
 
 | method | behavior |
 |---|---|
-| `initialize` | answers `protocolVersion:1`, `loadSession:false`, all `promptCapabilities` false, `authMethods:[]` |
-| `session/new` | `{cwd, mcpServers[]}` -> {sessionId, modes:[]}`. One engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions can carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` is ignored (attach servers with `--mcp-proxy`) |
-| `session/prompt` | text blocks joined with `\n` into one user record, the turn runs to completion streaming `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`), the answer carries the mapped `stopReason` (`end_turn`, `max_tokens`, `refusal`, `cancelled`) |
+| `initialize` | answers `protocolVersion:1`, `loadSession` (true only with `--session-store`), `sessionCapabilities:{resume,close}`, all `promptCapabilities` false, `authMethods:[]` |
+| `session/new` | `{cwd, mcpServers[]}` -> {sessionId, modes:[]}`. One engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions can carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` is ignored (attach servers with `--mcp-proxy`). With `--session-store`: the session persists as `<dir>/<sessionId>.jsonl` (the conversation store, see below) |
+| `session/load` | `{sessionId, cwd?, mcpServers[]?}` -> {}. Requires `--session-store`. Rebuilds the engine from `<dir>/<sessionId>.jsonl`, replays the whole conversation as `session/update` notifications (`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`), answers `{}` after the last update. A session id already live in this process is replaced. The `cwd` param drives the tools only: the stored `system` record wins byte for byte (the repl's resume rule), a changed cwd never rewrites the prompt. Unknown id or a missing store file: `-32002` |
+| `session/resume` | `{sessionId}` -> {}. A live session answers at once, no replay. An id this process never saw (or already closed): `-32002` |
+| `session/close` | `{sessionId}` -> {}. Cancels a running turn (the `session/cancel` path), frees the engine, drops the slot. Idempotent: an unknown id answers `{}` too |
+| `session/prompt` | text blocks joined with `\n` into one user record, the turn runs to completion streaming `session/update` notifications, the answer carries the mapped `stopReason` (`end_turn`, `max_tokens`, `refusal`, `cancelled`) |
 | `session/cancel` | raises the engine's stop flag. The in-flight turn ends at its next boundary and its prompt answers `stopReason:"cancelled"`. With no turn running it is a no-op |
 
 Unknown methods answer `-32601`, malformed lines `-32700`. Batches are
-rejected. Notifications are never answered.
+rejected. Notifications are never answered. Session ids are hex
+(`acp_session_id`); `session/load` rejects any other shape (`-32602`),
+so a client-supplied id never walks the filesystem.
 
 Only the protocol rides stdout. Every log line goes to stderr, so
 piped transcripts stay clean JSON Lines.
+
+## --session-store <dir>
+
+Persists each session as `<dir>/<sessionId>.jsonl` - the same
+conversation store `llmkit agent --conversation-store` writes: one
+line per transcript record (user, thinking, response, tool request,
+tool response, error) plus the `system` record (prompt, headstart
+listing, AGENTS.md, USER.md, loaded skill blocks). Records append as
+the session runs (partial chunks included - `tlist_ingest` refolds
+them on load). An automatic compaction rewrites the file whole, the
+previous bytes move to `<id>.jsonl.pre-auto-compaction`.
+
+`session/load` replays such a file into a fresh engine, the session
+continues from there, appending to the same store. The flag turns
+`loadSession` on in the `initialize` banner; without it the banner
+keeps `loadSession:false` and `session/load` answers `-32002` (the
+file is the only source of a stored session).
+
+A store dir that cannot hold the file fails `session/new` (`-32603`):
+the flag asked for persistence, a silent degraded mode would lose the
+conversation. A write failure mid-session (disk full, removed dir)
+stops the persistence for that session, logs once on stderr, the
+conversation itself goes on - same rule the repl follows.
 
 ## --bundle full|read-only
 
@@ -71,7 +100,8 @@ A `--mcp-proxy` server named `deepwiki` wins over the bundled one.
         "path": "/usr/local/bin/llmkit",
         "args": ["acp", "--anthropic", "https://api.anthropic.com",
                  "--key", "sk-...", "--model", "claude-sonnet-4-5",
-                 "--bundle", "full"]
+                 "--bundle", "full", "--session-store",
+                 "~/.local/share/llmkit/acp-sessions"]
       }
     }
   }
@@ -86,6 +116,10 @@ Notes:
   is read from the session's dir (`.agents/USER.md` likewise, home
   dir as the fallback), and the parent never chdirs - so
   mixed-cwd sessions stay isolated.
+- `--session-store` gives Zed the resume path: Zed calls
+  `session/load` when a thread is reopened, the agent replays the
+  stored conversation. The store dir must exist and be writable by
+  the agent process (no `~` expansion - give an absolute path).
 - `session/prompt` accepts text blocks only (the advertised
   `promptCapabilities` are all false). Anything else answers
   `-32602`.
@@ -97,4 +131,10 @@ thread parses lines into a queue so `session/cancel` lands while a
 turn runs. The engine bridge reuses the `call`/`repl` machinery
 (`call_compile`, `call_build_agent_tools`, `repl_deepwiki_build`,
 `inject_agents_md`). The engine's emit sink translates records into
-`session/update` notifications (`acp_record_to_update`).
+`session/update` notifications (`acp_record_to_update`). The session
+store reuses the repl's conversation store primitives (`store_keeps`,
+`store_write`, `store_load_quiet`, `store_rewrite_file` in
+`src/repl.c`): the sink appends every kept record, the user record
+persists at prompt time (the sink never sees it), the automatic
+compaction rewrites the file whole, `session/load` replays the
+ingested transcript through the same record -> update translation.

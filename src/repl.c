@@ -115,30 +115,39 @@ typedef struct repl_sink {
     bool pe_dead;     /* a syntax break: no split renders */
 } repl_sink_t;
 
+/* the record classes a store keeps: every transcript record, partials
+   included (a streamed block arrives as partial chunks plus an
+   empty-text final, the text only exists whole in that sequence - the
+   runner's stdout stream, refolded by tlist_ingest on load). Config and
+   control records are not conversation - the system record is the
+   exception: it carries the session's loaded skills, so a resumed
+   session can rebuild its dedupe list. shared with the acp session
+   store */
+bool store_keeps(const cJSON *rec) { return rec_classify(rec) == R_USER ||
+                                         rec_classify(rec) == R_ERROR ||
+                                         rec_classify(rec) == R_TOOL_REQUEST ||
+                                         rec_classify(rec) == R_TOOL_RESPONSE ||
+                                         rec_classify(rec) == R_THINKING ||
+                                         rec_classify(rec) == R_RESPONSE ||
+                                         rec_classify(rec) == R_SYSTEM; }
+
+/* one record as a jsonl line on f; false on a write failure */
+bool store_write(FILE *f, const cJSON *rec) {
+    char *p = cJSON_PrintUnformatted((cJSON *)rec);
+    if (!p) return false;
+    size_t n = strlen(p);
+    bool ok = fwrite(p, 1, n, f) == n && fputc('\n', f) != EOF;
+    cJSON_free(p);
+    return ok;
+}
+
 /* the store's write side: called from the sink for every emitted record
    and from the loop for every submitted user record */
 static void store_persist(repl_sink_t *s, const cJSON *rec) {
     if (!s->store || s->store_fail) return;
-    int k = rec_classify(rec);
-    /* every transcript record, partials included: a streamed block
-       arrives as partial chunks plus an empty-text final, the text only
-       exists whole in that sequence (the runner's stdout stream, refolded
-       by tlist_ingest on load). Config and control records are not
-       conversation - the system record is the exception: it carries
-       the session's loaded skills, so a resumed session can rebuild
-       its dedupe list. */
-       bool keep =
-           k == R_USER || k == R_ERROR || k == R_TOOL_REQUEST ||
-           k == R_TOOL_RESPONSE || k == R_THINKING || k == R_RESPONSE ||
-           k == R_SYSTEM;
-    if (!keep) return;
-    char *p = cJSON_PrintUnformatted((cJSON *)rec);
-    if (!p) return;
-    size_t n = strlen(p);
-    if (fwrite(p, 1, n, s->store) != n || fputc('\n', s->store) == EOF ||
-        fflush(s->store) != 0)
+    if (!store_keeps(rec)) return;
+    if (!store_write(s->store, rec) || fflush(s->store) != 0)
         s->store_fail = true;
-    cJSON_free(p);
 }
 
 /* the turn's timing spans and token totals, reset by the session loop at
@@ -603,19 +612,19 @@ static void store_load_fail(store_load_t *sc, const char *msg) {
     cJSON_Delete(err);
 }
 
-static void store_load_line(void *ctx, char *line /*malloc'd*/) {
-    store_load_t *sc = ctx;
-    if (sc->rc != EXIT_OK) {
-        free(line);
-        return;
-    }
-    cJSON *rec = jsonl_parse_line(line);
-    free(line);
-    if (!rec) {
-        store_load_fail(sc, "malformed json line in the conversation store");
-        return;
-    }
+/* one store line into the transcript: the shared core of the repl's
+   display replay and the acp session load. the record classes mirror
+   store_keeps; a system record applies onto the engine and rebuilds the
+   skill dedupe list. the record class lands in *kind (R_UNKNOWN on a
+   malformed line), 0 on success else the exit code */
+static int store_ingest_line(engine_t *e, const char *line, int *kind,
+                             bool *system_seen) {
+    *kind = R_UNKNOWN;
+    cJSON *rec = jsonl_parse_line((char *)line);
+    if (!rec) return EXIT_INVALID_RECORD;
     int k = rec_classify(rec);
+    *kind = k;
+    int rc = EXIT_OK;
     switch (k) {
     case R_USER:
     case R_THINKING:
@@ -627,43 +636,71 @@ static void store_load_line(void *ctx, char *line /*malloc'd*/) {
             char *m = validate_content(
                 cJSON_GetObjectItemCaseSensitive(rec, "content"));
             if (m) {
-                store_load_fail(sc, m);
                 free(m);
-                cJSON_Delete(rec);
-                return;
+                rc = EXIT_INVALID_RECORD;
             }
         }
-        tlist_ingest(&sc->e->tr, rec); /* duplicates what it needs */
-        pretty_live_record(sc->live, rec);
-        cJSON_Delete(rec);
-        return;
+        if (rc == EXIT_OK) tlist_ingest(&e->tr, rec); /* dups what it needs */
+        break;
     }
     case R_SYSTEM: {
         char *m = validate_content(
             cJSON_GetObjectItemCaseSensitive(rec, "content"));
         if (m) {
-            store_load_fail(sc, m);
             free(m);
-            cJSON_Delete(rec);
-            return;
+            rc = EXIT_INVALID_RECORD;
+        } else {
+            engine_apply_config_record(e, rec);
+            engine_skill_loaded_rebuild(e);
+            if (system_seen) *system_seen = true;
         }
-        engine_apply_config_record(sc->e, rec);
-        engine_skill_loaded_rebuild(sc->e);
-        sc->system_seen = true;
-        cJSON_Delete(rec);
-        return;
+        break;
         }
-        default: /* config and control records: not conversation */
-        cJSON_Delete(rec);
+    default: /* config and control records: not conversation */
+        break;
+    }
+    cJSON_Delete(rec);
+    return rc;
+}
+
+static void store_load_line(void *ctx, char *line /*malloc'd*/) {
+    store_load_t *sc = ctx;
+    if (sc->rc != EXIT_OK) {
+        free(line);
         return;
     }
+    /* the display hook first: the replayed record renders through the
+       prettyprint renderer as the line is read (the acp load has no
+       display - its replay ships session/update notifications) */
+    cJSON *rec = jsonl_parse_line(line);
+    if (rec) {
+        int k = rec_classify(rec);
+        if (k == R_USER || k == R_THINKING || k == R_RESPONSE ||
+            k == R_TOOL_REQUEST || k == R_TOOL_RESPONSE || k == R_ERROR)
+            pretty_live_record(sc->live, rec);
+        cJSON_Delete(rec);
+    }
+    int kind = R_UNKNOWN;
+    if (store_ingest_line(sc->e, line, &kind, &sc->system_seen) != 0)
+        store_load_fail(sc, "malformed json line in the conversation store");
+    free(line);
+}
+
+/* the store replay's shared tail: a store that ends mid-block - an
+   interrupted turn's trailing partial - closes the block, so the next
+   turn starts a fresh one (the acp load shares it) */
+void store_load_close_tail(engine_t *e) {
+    if (!e->tr.n) return;
+    trec_t *last = e->tr.v[e->tr.n - 1];
+    if ((last->kind == T_THINK || last->kind == T_TEXT) && !last->complete)
+        last->complete = true;
 }
 
 /* replay a store onto out and into the engine transcript; 0 ok - a file
-    that does not exist is a fresh conversation - else the exit code.
-    system_seen (may be NULL) tells whether the store carried a system
-    record: the session's boot-time system is persisted only when it
-    did not, so a resumed session keeps the stored one byte for byte */
+   that does not exist is a fresh conversation - else the exit code.
+   system_seen (may be NULL) tells whether the store carried a system
+   record: the session's boot-time system is persisted only when it
+   did not, so a resumed session keeps the stored one byte for byte */
 static int store_load(engine_t *e, FILE *out, const char *path,
                       bool *system_seen) {
     FILE *f = fopen(path, "r");
@@ -685,19 +722,37 @@ static int store_load(engine_t *e, FILE *out, const char *path,
                             "store");
         rc = EXIT_INVALID_RECORD;
     }
-    if (rc == EXIT_OK) {
-        /* a store that ends mid-block - an interrupted turn's trailing
-           partial: the block closes, the next turn starts a fresh one */
-        if (e->tr.n) {
-            trec_t *last = e->tr.v[e->tr.n - 1];
-            if ((last->kind == T_THINK || last->kind == T_TEXT) &&
-                !last->complete)
-                last->complete = true;
-        }
-    }
+    if (rc == EXIT_OK) store_load_close_tail(e);
     if (pretty_live_io_failed(live)) rc = EXIT_OUT_OF_CHANNEL;
     pretty_live_flush(live); /* held brief request lines, not lost */
     pretty_live_free(live);
+    return rc;
+}
+
+/* the quiet twin of store_load_line (the acp session load): no display,
+   the ingest core alone */
+static void store_load_line_quiet(void *ctx, char *line /*malloc'd*/) {
+    store_load_t *sc = ctx;
+    int kind = R_UNKNOWN;
+    if (store_ingest_line(sc->e, line, &kind, &sc->system_seen) != 0)
+        sc->rc = EXIT_INVALID_RECORD;
+    free(line);
+}
+
+/* replay a store into the engine transcript with no display (the acp
+   session load). same contract as store_load minus the out channel:
+   0 ok - a file that does not exist is a fresh conversation - else the
+   exit code */
+int store_load_quiet(engine_t *e, const char *path, bool *system_seen) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    store_load_t sc = { e, NULL, false, EXIT_OK };
+    bool ok = jsonl_read_stream(f, store_load_line_quiet, &sc);
+    fclose(f);
+    if (system_seen) *system_seen = sc.system_seen;
+    int rc = sc.rc;
+    if (!ok && rc == EXIT_OK) rc = EXIT_INVALID_RECORD;
+    if (rc == EXIT_OK) store_load_close_tail(e);
     return rc;
 }
 
@@ -2075,20 +2130,21 @@ static int slash_new(slash_state_t *sl, engine_t *e) {
     }
 
 /* rewrite the conversation store whole - the session's system record
-    (when one stands), then the transcript as it is now: the file is
-    append-only, so a transcript changed in place (/compaction's drops,
-    /new's clear) must be written out again or the next session's replay
-    would resurrect what the session dropped. the previous bytes move to
-    `path` + backup_suffix (a previous backup is overwritten), then the
-    store is truncated and rewritten. the system line rides the rewrite
-    too: a skill block loaded this session lives in the record alone.
-    returns true on success. */
-static bool store_rewrite(engine_t *e, const char *path,
-                          const char *backup_suffix) {
-    repl_sink_t *s = e->emit_ctx;
-    if (s->store) { /* closed first: the rewrite owns the file now */
-        fclose(s->store);
-        s->store = NULL;
+   (when one stands), then the transcript as it is now: the file is
+   append-only, so a transcript changed in place (/compaction's drops,
+   /new's clear) must be written out again or the next session's replay
+   would resurrect what the session dropped. the previous bytes move to
+   `path` + backup_suffix (a previous backup is overwritten), then the
+   store is truncated and rewritten. the system line rides the rewrite
+   too: a skill block loaded this session lives in the record alone.
+   handle: the store's open append handle (NULL when none) - closed
+   first, reopened for append on success. shared with the acp session
+   store. returns true on success. */
+bool store_rewrite_file(engine_t *e, const char *path,
+                        const char *backup_suffix, FILE **handle) {
+    if (handle && *handle) { /* closed first: the rewrite owns the file */
+        fclose(*handle);
+        *handle = NULL;
     }
     char bak[4096];
     snprintf(bak, sizeof bak, "%s%s", path, backup_suffix);
@@ -2101,38 +2157,40 @@ static bool store_rewrite(engine_t *e, const char *path,
     }
     bool ok = true;
     if (e->system) {
-        char *p = cJSON_PrintUnformatted(e->system);
-        size_t n = p ? strlen(p) : 0;
-        if (!p || fwrite(p, 1, n, f) != n || fputc('\n', f) == EOF)
-            ok = false;
-        cJSON_free(p);
+        if (!store_write(f, e->system)) ok = false;
     }
     for (size_t i = 0; i < e->tr.n && ok; i++) {
         cJSON *rec = trec_record(e->tr.v[i]);
-        char *p = rec ? cJSON_PrintUnformatted(rec) : NULL;
-        if (!p) {
-            ok = false;
-        } else {
-            size_t n = strlen(p);
-            if (fwrite(p, 1, n, f) != n || fputc('\n', f) == EOF)
-                ok = false;
-            cJSON_free(p);
-        }
+        if (!rec || !store_write(f, rec)) ok = false;
         cJSON_Delete(rec);
     }
     if (fflush(f) != 0) ok = false;
     if (fclose(f) != 0) ok = false;
     if (!ok) {
         /* the rewrite failed midway: the original replaces the partial
-           file, nothing is lost */
+         file, nothing is lost */
         remove(path);
         rename(bak, path);
         return false;
     }
+    if (!handle) return true;
     /* reopened for append: the session keeps persisting from here */
-    s->store = fopen(path, "a");
-    return s->store != NULL;
+    *handle = fopen(path, "a");
+    return *handle != NULL;
+}
+
+static bool store_rewrite(engine_t *e, const char *path,
+                          const char *backup_suffix) {
+    repl_sink_t *s = e->emit_ctx;
+    if (!store_rewrite_file(e, path, backup_suffix, &s->store)) {
+        if (s->store) { /* the reopen left a handle: not ours */
+            fclose(s->store);
+            s->store = NULL;
+        }
+        return false;
     }
+    return true;
+}
 
     /* a failed store rewrite: the handle (if the reopen left one) closes,
     the store is marked failed - the exit turns io_error - and the line
