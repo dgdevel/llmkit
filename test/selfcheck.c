@@ -137,6 +137,9 @@ static size_t g_seen_trn;
 /* the llm record as json at each fake turn: /models and /thinking swap
    it mid-session, the wire reads the fresh one per turn */
 static char g_seen_llm[4096];
+/* the exposed tool names at each fake turn, comma-joined: the mcp
+ listing the model would see (a client-supplied acp server lands here) */
+static char g_seen_tools[4096];
 
 static void capture_llm(const engine_t *e) {
     g_seen_llm[0] = '\0';
@@ -208,6 +211,20 @@ static int fwire_turn(wire_t *base, engine_t *e, turn_out_t *out) {
         }
     }
     memset(out, 0, sizeof *out);
+    /* the tool names the model is offered this turn */
+    {
+        g_seen_tools[0] = '\0';
+        size_t off = 0;
+        if (e->tools) {
+            for (size_t i = 0; i < e->tools->n && off + 2 < sizeof g_seen_tools;
+                 i++) {
+                const char *nm = e->tools->v[i].exposed_name;
+                int w = snprintf(g_seen_tools + off, sizeof g_seen_tools - off,
+                                 "%s%s", off ? "," : "", nm ? nm : "");
+                if (w > 0) off += (size_t)w;
+            }
+        }
+    }
     fturn_t *t = &f->turns[f->pos < f->nturns ? f->pos++ : f->nturns - 1];
     if (t->kind == TURN_FATAL) {
         out->error_rec = cJSON_Parse(t->fatal_json);
@@ -12007,7 +12024,112 @@ static void test_acp_turn(void) {
     g_ftools.pos = 0;
     }
 
-static void test_acp(void) {
+/* session/new mcpServers[]: the client's stdio server rides the tools
+ record (command + args quoted into command_line, env as the `env K=V`
+ prefix), its tools reach the model under the name prefix, a tool call
+ round-trips through the real mcp client. a duplicate name (or one the
+ flags own) is a skipped entry, the session lives; a malformed entry
+ answers -32602 and no session is born. http/sse map their headers onto
+ the record (connect failure is the server's own non-fatal error) */
+static void test_acp_mcp_servers(void) {
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"tool_request\",\"tool\":\"cli.echo\","
+              "\"arguments\":{\"text\":\"via client\"},\"id\":\"t1\"}"},
+          .nrecs = 1, .kind = TURN_TOOLS, .abort_after = -1 },
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    g_factory_wire = fwire_new(turns, 2);
+    g_acp_wire_factory = acp_ftool_factory;
+    g_ftools = (ftool_script_t){ NULL, 0, 0 };
+    g_acp_tool_exec = NULL; /* the real mcp client, no fake exec */
+
+    void *st = acp_test_state_new("--openai http://x");
+    check(st != NULL, "acp mcp: test state builds");
+
+    /* malformed entries: -32602, no session id in the reply */
+    const char *bad[] = {
+        "{\"name\":\"x\"}",
+        "{\"name\":\"x\",\"command\":\"\"}",
+        "{\"name\":\"x\",\"command\":\"c\",\"args\":[1]}",
+        "{\"name\":\"x\",\"command\":\"c\",\"env\":[{\"value\":\"v\"}]}",
+        "{\"name\":\"x\",\"type\":\"ftp\"}",
+        "{\"name\":\"x\",\"type\":\"http\"}",
+        "{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/mcp\"}",
+        "\"nope\"",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char line[512];
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\","
+                 "\"params\":{\"cwd\":\".\",\"mcpServers\":[%s]}}",
+                 bad[i]);
+        char *ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "-32602") != NULL &&
+                  strstr(ob, "sessionId") == NULL,
+              "acp mcp: a malformed entry is -32602, no session");
+        free(ob);
+    }
+
+    /* the good one: FAKE_MCP_PY through command+args+env. the env var
+       rides the spawn line (the fake server ignores it: the quoting must
+       survive `sh -c`, a broken line would never connect). the second
+       `cli` is a duplicate: skipped, the session lives. the http entry
+       points at a dead port: a non-fatal connect failure, its tools
+       never reach the model */
+    write_file("/tmp/llmkit-test-fake-mcp.py", FAKE_MCP_PY);
+    char line[1024];
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+             "\"params\":{\"cwd\":\".\",\"mcpServers\":["
+             "{\"name\":\"cli\",\"command\":\"python3\","
+             "\"args\":[\"/tmp/llmkit-test-fake-mcp.py\"],"
+             "\"env\":[{\"name\":\"ACP_TEST_TOKEN\",\"value\":\"s e'c\\\"r et\"},"
+             "{\"name\":\"EMPTY\"}]},"
+             "{\"name\":\"cli\",\"command\":\"python3\","
+             "\"args\":[\"/tmp/llmkit-test-fake-mcp.py\"]},"
+             "{\"name\":\"httpcli\",\"type\":\"http\","
+             "\"url\":\"http://127.0.0.1:1/mcp\","
+             "\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer t\"}]}]}}");
+    char *ob = acp_serve_one(st, line);
+    char sid[80] = "";
+    acp_sid_of(ob, sid, sizeof sid);
+    check(sid[0] != '\0', "acp mcp: session/new with servers answers");
+    free(ob);
+    if (!sid[0]) {
+        acp_test_state_free(st);
+        g_acp_wire_factory = NULL;
+        return;
+    }
+
+    snprintf(line, sizeof line,
+             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+             "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+             "[{\"type\":\"text\",\"text\":\"call it\"}]}}",
+             sid);
+    ob = acp_serve_one(st, line);
+    check(ob && strstr(ob, "\"title\":\"cli.echo via client\"") != NULL,
+          "acp mcp: the client server's tool is called");
+    check(ob && strstr(ob, "echo: via client") != NULL,
+          "acp mcp: the tool result round-trips through the mcp client");
+    check(ob && strstr(ob, "the answer") != NULL &&
+              strstr(ob, "\"stopReason\":\"end_turn\"") != NULL,
+          "acp mcp: the turn completes");
+    free(ob);
+    /* the model saw the client server's tools under its prefix, none of
+       the failed http server */
+    check(strstr(g_seen_tools, "cli.echo") != NULL,
+          "acp mcp: the model sees cli.echo");
+    check(strstr(g_seen_tools, "httpcli.") == NULL,
+          "acp mcp: an unconnected server offers no tools");
+
+    acp_test_state_free(st);
+    g_acp_wire_factory = NULL;
+    }
+
+    static void test_acp(void) {
     test_acp_translation();
     test_acp_dispatch();
     test_acp_turn();
@@ -12016,6 +12138,7 @@ static void test_acp(void) {
     test_acp_headstart();
     test_acp_brave_key();
     test_acp_session_store();
+    test_acp_mcp_servers();
     }
 
 /* ================= mdterm ================= */

@@ -660,6 +660,12 @@ static int acp_handle_initialize(acp_state_t *st, const cJSON *params,
     cJSON_AddBoolToObject(pc, "audio", false);
     cJSON_AddBoolToObject(pc, "embeddedContext", false);
     cJSON_AddItemToObject(caps, "promptCapabilities", pc);
+    /* the client's mcpServers[] ride the tools record: every transport
+       the record knows (stdio, http, sse) is accepted */
+    cJSON *mc = cJSON_CreateObject();
+    cJSON_AddBoolToObject(mc, "http", true);
+    cJSON_AddBoolToObject(mc, "sse", true);
+    cJSON_AddItemToObject(caps, "mcpCapabilities", mc);
     cJSON_AddItemToObject(res, "agentCapabilities", caps);
     cJSON_AddItemToObject(res, "authMethods", cJSON_CreateArray());
     *result_out = res;
@@ -734,11 +740,175 @@ static int acp_session_bundle(acp_state_t *st, acp_session_t *s,
     return rc;
 }
 
-/* build a session's engine from the flags and the bundle: the llm and
-   options records first, then the bundle's prompt and servers, then the
-   headstart listing, AGENTS.md and USER.md. s->id, s->cwd and s->e must
-   stand. returns 0, else the exit code */
-static int acp_session_build(acp_state_t *st, acp_session_t *s) {
+/* the client's mcpServers[] (acp: {name, command, args[], env[]} or
+ {type:http|sse, name, url, headers[]}) -> one tools-record server entry.
+ the stdio entry rides the shell line llmkit already spawns (`sh -c`):
+ command and args shell-quoted, the env list as a quoted `env K=V ...`
+ prefix (cmd.exe has no env: windows rejects the entry). http/sse map
+ their header list onto the record's headers object. NULL + err on a
+ malformed entry (nothing is spawned: -32602 territory) */
+static cJSON *acp_mcp_entry(const cJSON *srv, char *err, size_t errsz) {
+    const char *name = rec_str(srv, "name");
+    if (!name || !*name) {
+        snprintf(err, errsz, "mcpServers entry missing name");
+        return NULL;
+    }
+    const char *ty = rec_str(srv, "type");
+    if (ty && strcmp(ty, "stdio") && strcmp(ty, "http") && strcmp(ty, "sse")) {
+        snprintf(err, errsz, "mcp server '%s': unknown transport '%s'", name, ty);
+        return NULL;
+    }
+    cJSON *e = cJSON_CreateObject();
+    if (!e) {
+        snprintf(err, errsz, "out of memory");
+        return NULL;
+    }
+    if (!ty || !strcmp(ty, "stdio")) {
+        const char *cmd = rec_str(srv, "command");
+        const cJSON *env = cJSON_GetObjectItemCaseSensitive(srv, "env");
+        if (!cmd || !*cmd) {
+            snprintf(err, errsz, "mcp server '%s': missing command", name);
+            cJSON_Delete(e);
+            return NULL;
+        }
+#ifdef _WIN32
+        if (cJSON_IsArray(env) && env->child) {
+            snprintf(err, errsz, "mcp server '%s': env is not supported on windows",
+                                                name);
+            cJSON_Delete(e);
+            return NULL;
+        }
+#endif
+        buf_t cl;
+        buf_init(&cl);
+        if (cJSON_IsArray(env) && env->child) {
+            buf_append_str(&cl, "env ");
+            for (const cJSON *v = env->child; v; v = v->next) {
+                const char *k = rec_str(v, "name"), *val = rec_str(v, "value");
+                if (!k || !*k) {
+                    snprintf(err, errsz, "mcp server '%s': an env entry missing name",
+                                                        name);
+                    buf_free(&cl);
+                    cJSON_Delete(e);
+                    return NULL;
+                }
+    /* an absent value is an empty one: `env K` alone would fail */
+                buf_t kv;
+                buf_init(&kv);
+                buf_append_str(&kv, k);
+                buf_append_byte(&kv, '=');
+                buf_append_str(&kv, val ? val : "");
+                call_shell_quote(&cl, kv.data);
+                buf_append_byte(&cl, ' ');
+                buf_free(&kv);
+            }
+        }
+        call_shell_quote(&cl, cmd);
+        const cJSON *args = cJSON_GetObjectItemCaseSensitive(srv, "args");
+        for (const cJSON *a = cJSON_IsArray(args) ? args->child : NULL; a;
+             a = a->next) {
+            if (!cJSON_IsString(a)) {
+                snprintf(err, errsz, "mcp server '%s': args must be strings", name);
+                buf_free(&cl);
+                cJSON_Delete(e);
+                return NULL;
+            }
+            buf_append_byte(&cl, ' ');
+            call_shell_quote(&cl, a->valuestring);
+        }
+        cJSON_AddStringToObject(e, "type", "stdio");
+        cJSON_AddStringToObject(e, "name", name);
+        cJSON_AddStringToObject(e, "command_line", cl.data ? cl.data : "");
+        buf_free(&cl);
+        return e;
+    }
+    const char *url = rec_str(srv, "url");
+    if (!url || !*url) {
+        snprintf(err, errsz, "mcp server '%s': missing url", name);
+        cJSON_Delete(e);
+        return NULL;
+    }
+    cJSON_AddStringToObject(e, "type", ty);
+    cJSON_AddStringToObject(e, "name", name);
+    cJSON_AddStringToObject(e, "url", url);
+    const cJSON *hdrs = cJSON_GetObjectItemCaseSensitive(srv, "headers");
+    if (cJSON_IsArray(hdrs) && hdrs->child) {
+        cJSON *h = cJSON_AddObjectToObject(e, "headers");
+        for (const cJSON *v = hdrs->child; v; v = v->next) {
+            const char *k = rec_str(v, "name"), *val = rec_str(v, "value");
+            if (!k || !*k) {
+                snprintf(err, errsz, "mcp server '%s': a header entry missing name",
+                                                    name);
+                cJSON_Delete(e);
+                return NULL;
+            }
+            cJSON_DeleteItemFromObjectCaseSensitive(h, k);
+            cJSON_AddStringToObject(h, k, val ? val : "");
+        }
+    }
+    return e;
+}
+
+/* merge the client's mcpServers[] into the session's tools record (the
+ flags' --mcp-proxy servers and the bundle's builtin/deepwiki ride the
+ same record). a name already taken - by the flags, the bundle or an
+ earlier client entry - is a non-fatal error record, the entry is
+ skipped (the deepwiki rule: an owned name never gets shadowed). a
+ malformed entry answers -32602 with the reason in *why (nothing was
+ spawned; the caller rolls the session slot back). no array or empty =
+ nothing requested */
+static int acp_session_mcp(engine_t *e, const cJSON *mcp, char *why,
+                           size_t whysz) {
+    if (!cJSON_IsArray(mcp) || !mcp->child) return 0;
+    if (!e->tools_cfg) {
+        e->tools_cfg = cJSON_Parse("{\"type\":\"tools\",\"tools\":[]}");
+        if (!e->tools_cfg) return -1;
+    }
+    cJSON *list = cJSON_GetObjectItemCaseSensitive(e->tools_cfg, "tools");
+    if (!cJSON_IsArray(list)) return -1;
+    for (const cJSON *srv = mcp->child; srv; srv = srv->next) {
+        char err[256] = "";
+        if (!cJSON_IsObject(srv))
+            snprintf(err, sizeof err, "mcpServers entries must be objects");
+        cJSON *entry = cJSON_IsObject(srv) ? acp_mcp_entry(srv, err, sizeof err)
+                                                : NULL;
+        if (!entry) {
+            snprintf(why, whysz, "%s", err);
+            return -2;
+        }
+        const char *nm = rec_str(entry, "name");
+        const cJSON *t;
+        cJSON_ArrayForEach(t, list)
+            if (!strcmp(rec_str(t, "name"), nm)) break;
+        if (t) {
+            char msg[256];
+            snprintf(msg, sizeof msg,
+            "mcp server '%s' already exists: the client's server is "
+            "skipped",
+            nm);
+            engine_emit_record(e, rec_error(EC_INVALID_RECORD, msg, false));
+            cJSON_Delete(entry);
+            continue;
+        }
+        cJSON_AddItemToArray(list, entry);
+    }
+    char *m = validate_tools(e->tools_cfg);
+    if (m) {
+        engine_emit_record(e, rec_error(EC_INVALID_RECORD, m, true));
+        free(m);
+        return EXIT_INVALID_RECORD;
+    }
+    return 0;
+}
+
+/* build a session's engine from the flags, the bundle and the client's
+    mcpServers[] (mcp, may be NULL): the llm and options records first, then
+    the bundle's prompt and servers, then the client's servers, then the
+ headstart listing, AGENTS.md and USER.md. s->id, s->cwd and s->e must
+ stand. returns 0, else the exit code (-2: a malformed client server,
+ the reason lands in why) */
+static int acp_session_build(acp_state_t *st, acp_session_t *s,
+                             const cJSON *mcp, char *why, size_t whysz) {
     s->e = engine_new(acp_sink_fn, s);
     if (!s->e) return -1;
     if (g_acp_wire_factory) /* the selfcheck's fake wire (seam) */
@@ -756,6 +926,9 @@ static int acp_session_build(acp_state_t *st, acp_session_t *s) {
     int rc = call_compile(&c, s->e, st->exe_path);
     if (rc == 0 && st->cfg.bundle != ACP_BUNDLE_NONE)
         rc = acp_session_bundle(st, s, &c);
+    if (rc == 0) /* the client's servers land after the bundle's: the
+                    bundle's acp_apply_tools replaced the record whole */
+        rc = acp_session_mcp(s->e, mcp, why, whysz);
     if (rc == 0) {
         /* NULL opts: the plain display interval, no --max-tool-rounds
            (acp has no such flag; the engine's default stands) */
@@ -802,7 +975,8 @@ static void acp_store_arm(acp_session_t *s, bool system_seen) {
 
 /* {cwd, mcpServers[]} -> {sessionId, modes:[]}: the engine bridge.
    everything a session needs is built here, once - the flags' llm and
-   options first, then the bundle's prompt and servers */
+   options first, then the bundle's prompt and servers, then the
+    client's mcpServers (acp_session_mcp) */
 static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
                                   cJSON **result_out) {
     /* the workspace is carried on the session, never a parent chdir:
@@ -813,10 +987,6 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
     const char *cwd = rec_str(params, "cwd");
     if (cwd && !*cwd) cwd = NULL; /* empty = inherit, same as absent */
     const cJSON *mcp = cJSON_GetObjectItemCaseSensitive(params, "mcpServers");
-    if (cJSON_IsArray(mcp) && mcp->child)
-        fprintf(stderr,
-                "llmkit acp: session/new mcpServers ignored (attach "
-                "servers with --mcp-proxy instead)\n");
     acp_session_t *s = acp_session_new(st);
     if (!s) {
         *result_out = NULL;
@@ -828,8 +998,16 @@ static int acp_handle_session_new(acp_state_t *st, const cJSON *params,
     }
     /* the store opens before the build: the boot's system record lands
        in it through the sink (acp_session_persist) */
+    char why[256] = "";
     int rc = acp_store_open(st, s);
-    if (rc == 0) rc = acp_session_build(st, s);
+    if (rc == 0) rc = acp_session_build(st, s, mcp, why, sizeof why);
+    if (rc == -2) { /* a malformed client server: nothing was spawned,
+                       the failed slot never existed */
+        fprintf(stderr, "llmkit acp: session/new: %s\n", why);
+        acp_session_remove(st, s);
+        *result_out = NULL;
+        return -7;
+    }
     if (rc == 0) acp_store_arm(s, false);
     if (rc) {
     fail:
@@ -931,10 +1109,20 @@ static int acp_handle_session_load(acp_state_t *st, const cJSON *params,
         s->cwd = strdup(cwd);
         if (!s->cwd) goto fail;
     }
+    const cJSON *mcp = cJSON_GetObjectItemCaseSensitive(params, "mcpServers");
     /* the store opens for append first: a load of a session the file
        never knew still gets a store, the conversation continues there */
+    char why[256] = "";
     int rc = acp_store_open(st, s);
-    if (rc == 0) rc = acp_session_build(st, s);
+    if (rc == 0) rc = acp_session_build(st, s, mcp, why, sizeof why);
+    if (rc == -2) { /* a malformed client server: nothing was spawned,
+                       the live session was replaced above - the load
+                       failed, the slot is gone */
+        fprintf(stderr, "llmkit acp: session/load: %s\n", why);
+        acp_session_remove(st, s);
+        *result_out = NULL;
+        return -7;
+    }
     if (rc == 0) {
         bool system_seen = false;
         rc = store_load_quiet(s->e, s->store_path, &system_seen);
@@ -1180,6 +1368,11 @@ static void acp_serve_message(acp_state_t *st, cJSON *msg) {
     }
     if (rc == -6) { /* the protocol's unknown-session code */
         acp_send_error(idc, -32002, "session not found");
+        return;
+    }
+    if (rc == -7) { /* a malformed mcpServers entry: the reason is on
+                       stderr (env/headers never ride the protocol) */
+        acp_send_error(idc, -32602, "invalid params: mcpServers");
         return;
     }
     if (rc == -1) { /* unknown method (JSON-RPC 2.0 sec.5.1) */

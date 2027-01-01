@@ -24,9 +24,9 @@ wire, `<api_base>` is the positional upstream base URL.
 
 | method | behavior |
 |---|---|
-| `initialize` | answers `protocolVersion:1`, `loadSession` (true only with `--session-store`), `sessionCapabilities:{resume,close}`, all `promptCapabilities` false, `authMethods:[]` |
-| `session/new` | `{cwd, mcpServers[]}` -> {sessionId, modes:[]}`. One engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions can carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` is ignored (attach servers with `--mcp-proxy`). With `--session-store`: the session persists as `<dir>/<sessionId>.jsonl` (the conversation store, see below) |
-| `session/load` | `{sessionId, cwd?, mcpServers[]?}` -> {}. Requires `--session-store`. Rebuilds the engine from `<dir>/<sessionId>.jsonl`, replays the whole conversation as `session/update` notifications (`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`), answers `{}` after the last update. A session id already live in this process is replaced. The `cwd` param drives the tools only: the stored `system` record wins byte for byte (the repl's resume rule), a changed cwd never rewrites the prompt. Unknown id or a missing store file: `-32002` |
+| `initialize` | answers `protocolVersion:1`, `loadSession` (true only with `--session-store`), `sessionCapabilities:{resume,close}`, all `promptCapabilities` false, `mcpCapabilities:{http:true,sse:true}`, `authMethods:[]` |
+| `session/new` | `{cwd, mcpServers[]}` -> {sessionId, modes:[]}`. One engine per session. The workspace rides the session: the built-in server child spawns with its own `--cwd` and `AGENTS.md` is read from the explicit dir, so sessions can carry different cwds in one process (Zed reuses the process across conversations). `mcpServers` (below) merge into the session's tools record next to the `--mcp-proxy` and `--bundle` servers. With `--session-store`: the session persists as `<dir>/<sessionId>.jsonl` (the conversation store, see below) |
+| `session/load` | `{sessionId, cwd?, mcpServers[]?}` -> {}. Requires `--session-store`. Rebuilds the engine from `<dir>/<sessionId>.jsonl` (the client's `mcpServers` reconnect on the fresh engine), replays the whole conversation as `session/update` notifications (`user_message_chunk`, `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`), answers `{}` after the last update. A session id already live in this process is replaced. The `cwd` param drives the tools only: the stored `system` record wins byte for byte (the repl's resume rule), a changed cwd never rewrites the prompt. Unknown id or a missing store file: `-32002` |
 | `session/resume` | `{sessionId}` -> {}. A live session answers at once, no replay. An id this process never saw (or already closed): `-32002` |
 | `session/close` | `{sessionId}` -> {}. Cancels a running turn (the `session/cancel` path), frees the engine, drops the slot. Idempotent: an unknown id answers `{}` too |
 | `session/prompt` | text blocks joined with `\n` into one user record, the turn runs to completion streaming `session/update` notifications, the answer carries the mapped `stopReason` (`end_turn`, `max_tokens`, `refusal`, `cancelled`) |
@@ -87,6 +87,44 @@ line (`--brave-key`, masked from `ps` once parsed). Without a bundle the
 flag parses but nothing consumes it.
 
 A `--mcp-proxy` server named `deepwiki` wins over the bundled one.
+
+## mcpServers
+
+`session/new` and `session/load` accept the protocol's `mcpServers` list
+(the [session setup](https://agentclientprotocol.com/protocol/session-setup)
+shape). Each entry becomes one server of the session's tools record
+([records.md](records.md#tools)), the same record the `--mcp-proxy` and
+`--bundle` servers ride, so its tools reach the model as
+`<name>.<tool>`:
+
+- stdio (no `type`, the default): `{name, command, args[], env[]}`.
+  `command` and `args` are shell-quoted into the record's
+  `command_line` (llmkit spawns every stdio server through `sh -c`, the
+  quoting keeps a value with spaces or quotes intact); `env` becomes a
+  quoted `env K=V ...` prefix on the same line (a missing `value` is an
+  empty string). Windows has no `env` executable: an entry carrying
+  `env` is rejected there.
+- `http` / `sse`: `{type, name, url, headers[]}`. The `headers` list
+  (`{name, value}` pairs) maps onto the record's `headers` object.
+
+A server name already taken - by a `--mcp-proxy` config, the bundle
+(`builtin`, `deepwiki`) or an earlier entry - is a non-fatal
+`invalid_record` error: the entry is skipped, the session lives (the
+owned name is never shadowed). A malformed entry (missing `name`,
+stdio without `command`, http/sse without `url`, an unknown `type`, a
+non-string `args` entry) answers `-32602` on `session/new`/`session/load`
+with the reason on stderr: nothing was spawned and no session was
+created. A server that fails to connect is the ordinary non-fatal
+`connect_failed` (its tools simply never reach the model), the record's
+own `required` semantics do not apply to client servers.
+
+`env` and `headers` values are credentials: they ride the spawn line /
+the http request only, never the protocol, the session store or a log
+(the spawn line is visible to `ps`, like every `command_line` server -
+the same trade-off `--mcp-proxy` configs make).
+
+`session/resume` of a live session takes no servers: the servers the
+session was built with keep running.
 
 ## Zed
 
