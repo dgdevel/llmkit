@@ -11803,7 +11803,6 @@ static void test_acp_turn(void) {
     notifications, the next prompt carries the reloaded history. close
     drops the slot (idempotent), resume answers a live session only */
     static void test_acp_session_store(void) {
-    const char *dir = "/tmp/llmkit-test-acp-store";
     char line[1024];
     system("rm -rf /tmp/llmkit-test-acp-store");
     check(system("mkdir -p /tmp/llmkit-test-acp-store") == 0,
