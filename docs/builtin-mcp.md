@@ -45,7 +45,7 @@ A platform-dependent description ships in both variants. The extra `<argument>.w
 | `process_exec` | `cmdline: string` | exit code or pid + last output line + PID pseudo-paths of the output files |
 | `process_status` | `pid: int` | same report for one spawned pid. Any other pid: running state |
 | `process_wait` | `pid: int, timeout: int` | waits, then the same report |
-| `process_send_signal` | `pid: int, signal: string` | delivery confirmation, or the exit status of a spawned pid |
+| `process_send_signal` | `pid: int, signal: string` | the `process_status` report when a spawned pid dies within 5s of the signal, else the delivery confirmation |
 | `skills_search` | `keywords: string` | matching skills as records |
 | `skills_read` | `name: string` | the skill's SKILL.md text |
 | `now` | none | current date and time, iso 8601 + utc offset + timezone name |
@@ -253,9 +253,9 @@ Waits for a pid spawned by this server to terminate, or for `timeout` whole seco
 
 Sends `signal` to `pid`. The name is named, not numbered: the names are a small portable subset, not the full posix zoo. Own children (spawned by this server) get the full treatment. Other pids are addressed by id alone.
 
-Posix delivers the real signals: `int` SIGINT, `term` SIGTERM, `hup` SIGHUP, `usr1`/`usr2`, and `kill` SIGKILL (uncatchable). A spawned pid that dies on the spot has its exit code ride along in the confirmation line. Anything slower is the caller's next `process_status` call.
+Posix delivers the real signals: `int` SIGINT, `term` SIGTERM, `hup` SIGHUP, `usr1`/`usr2`, and `kill` SIGKILL (uncatchable). After the signal is delivered to a spawned pid the tool waits up to 5 seconds for it to die: when it ends inside that window the reply is the full `process_status` report (exit code, duration, `Last line`, the PID pseudo-paths of the output files), so the caller reads the outcome without a second call. A process that survives the window (it caught or ignored the signal, or is slow to shut down) gets the plain confirmation line `signal ${name} sent to pid ${pid} and its process group`; its exit code is then the caller's next `process_status` or `process_wait` call.
 
-Windows has no cross-process signals. `kill` force-terminates via `TerminateProcess`: no cleanup handlers run, and the caller learns only the delivery, not a trustworthy exit reason. `int`/`term` deliver a `CTRL_BREAK_EVENT` to the child's process group. This is possible only for processes this server spawned (they start with `CREATE_NEW_PROCESS_GROUP`, so the group id is the pid) and only when they share this console. Some programs ignore it, so the reply points to `kill` as the fallback. All other names are rejected up front, per the windows tool description, which differs from the posix one on purpose. Each build bundles both text variants and `#ifdef _WIN32` picks the true one at compile time. `tools/list` therefore never advertises options the platform cannot honor.
+Windows has no cross-process signals. `kill` force-terminates via `TerminateProcess`: no cleanup handlers run, and the caller learns only the delivery, not a trustworthy exit reason. `int`/`term` deliver a `CTRL_BREAK_EVENT` to the child's process group. This is possible only for processes this server spawned (they start with `CREATE_NEW_PROCESS_GROUP`, so the group id is the pid) and only when they share this console. Some programs ignore it, so the reply points to `kill` as the fallback. The same 5-second window applies: a spawned pid that ends inside it gets the `process_status` report instead of the delivery line. All other names are rejected up front, per the windows tool description, which differs from the posix one on purpose. Each build bundles both text variants and `#ifdef _WIN32` picks the true one at compile time. `tools/list` therefore never advertises options the platform cannot honor.
 
 ### skills_search(keywords)
 

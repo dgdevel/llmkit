@@ -1,1 +1,2 @@
 Signal a process. 'kill', 'int' and 'term'. We are on windows platform.
+When the process dies within 5 seconds of the signal the reply is the full process_status report (exit code, duration, last output line, output paths); otherwise a delivery confirmation.

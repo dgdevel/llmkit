@@ -4320,7 +4320,75 @@ static void test_builtin(void) {
                   !strstr(t, "still running"),
               "builtin: process_wait sees the termination");
         free(t);
-    }
+        }
+
+        /* process_send_signal: a spawned pid that dies within the window
+        answers the full process_status report; one that survives the
+        signal gets the plain confirmation line */
+        t = bc_call("process_exec", "{\"cmdline\":\"echo sig-ready; sleep 30\"}",
+                &ie);
+        check(!ie && t && strstr(t, "is still running") &&
+              strstr(t, ": sig-ready\n"),
+          "builtin: process_send_signal setup: a pid left running");
+        pid = -1;
+        if (t) {
+        char *pp = strstr(t, "PID ");
+        if (pp) pid = strtol(pp + 4, NULL, 10);
+        }
+        free(t);
+        if (pid > 0) {
+        char sargs[96];
+        snprintf(sargs, sizeof sargs,
+                 "{\"pid\":%ld,\"signal\":\"term\"}", pid);
+        t = bc_call("process_send_signal", sargs, &ie);
+        check(!ie && t && strstr(t, "terminated.") &&
+                  strstr(t, "Exit Code: 143") &&
+                  strstr(t, "Duration: ") &&
+                  strstr(t, ": sig-ready\n") &&
+                  strstr(t, "Process output available in PID:") &&
+                  !strstr(t, "still running") &&
+                  !strstr(t, "signal term sent"),
+              "builtin: process_send_signal of a dying pid is the full report");
+        free(t);
+        snprintf(sargs, sizeof sargs, "{\"pid\":%ld}", pid);
+        t = bc_call("process_status", sargs, &ie);
+        check(!ie && t && strstr(t, "Exit Code: 143"),
+              "builtin: process_status after the signal agrees");
+        free(t);
+        }
+
+        /* a process that ignores SIGTERM: trap it and keep running; the
+        reply stays the confirmation, the pid is still alive */
+        t = bc_call("process_exec",
+                "{\"cmdline\":\"trap '' TERM; echo stub; sleep 30\"}", &ie);
+        check(!ie && t && strstr(t, "is still running") &&
+              strstr(t, ": stub\n"),
+          "builtin: process_send_signal setup: a stubborn pid");
+        pid = -1;
+        if (t) {
+        char *pp = strstr(t, "PID ");
+        if (pp) pid = strtol(pp + 4, NULL, 10);
+        }
+        free(t);
+        if (pid > 0) {
+        char sargs[96];
+        snprintf(sargs, sizeof sargs,
+                 "{\"pid\":%ld,\"signal\":\"term\"}", pid);
+        t = bc_call("process_send_signal", sargs, &ie);
+        check(!ie && t &&
+                  strstr(t, "signal term sent to pid") &&
+                  strstr(t, "and its process group") &&
+                  !strstr(t, "Exit Code:") &&
+                  !strstr(t, "terminated."),
+              "builtin: process_send_signal of a surviving pid is a confirmation");
+        free(t);
+        snprintf(sargs, sizeof sargs,
+                 "{\"pid\":%ld,\"signal\":\"kill\"}", pid);
+        t = bc_call("process_send_signal", sargs, &ie);
+        check(!ie && t && strstr(t, "Exit Code: 137"),
+              "builtin: process_send_signal kill ends the stubborn pid");
+        free(t);
+        }
 
     /* skills tools: fixed roots (<cwd>/.agents/skills, $HOME/.agents/
        skills), so the test chdirs into a scratch tree and overrides HOME */

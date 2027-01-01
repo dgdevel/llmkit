@@ -10,9 +10,11 @@
 #include <time.h>
 
 /* process_exec runs a command line through the shell and waits 2min;
-    process_status reports on a pid it spawned - or, minus the output,
-    on any other pid in the os; process_wait blocks on one until it
-    exits or a timeout passes. Every process owns one
+     process_status reports on a pid it spawned - or, minus the output,
+     on any other pid in the os; process_wait blocks on one until it
+     exits or a timeout passes; process_send_signal delivers a signal
+     and, when the child dies within 5s, answers the same full report
+     instead of a bare confirmation. Every process owns one
     record for the lifetime of the server: the pid, the exit code once
     reaped, and the output. stdout and stderr arrive on two pipes and
     land in two separate per-process temp files, <stem>.stdout and
@@ -923,6 +925,22 @@ static void proc_report_foreign(buf_t *out, long long pid, bool alive) {
 
 /* ---- process tools ---- */
 
+/* the wait for a signalled child to die: when it ends inside this
+   window the reply is the full process_status report, so the caller
+   learns the exit code and the output paths without a second call */
+#define BM_PROC_SIG_WAIT_S 5.0
+
+/* poll the reap for up to wait_s; true when the process exited */
+static bool proc_wait_exit(proc_rec_t *p, double wait_s) {
+    double t0 = mono_now();
+    for (;;) {
+        proc_reap(p);
+        if (p->exited) return true;
+        if (mono_now() - t0 >= wait_s) return false;
+        msleep(20);
+    }
+}
+
 void tool_process_exec(const cJSON *args, buf_t *out, bool *is_error) {
     const char *cmdline = NULL;
     if (!bm_need_str(args, "cmdline", &cmdline, out)) {
@@ -1345,6 +1363,11 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
                 *is_error = true;
                 return;
             }
+            if (p && proc_wait_exit(p, BM_PROC_SIG_WAIT_S)) {
+                proc_report(out, p);
+                bm_sanitize_utf8(out);
+                return;
+            }
             buf_appendf(out, "pid %lld and its process tree "
                              "force-terminated (exit code 1); no cleanup "
                              "handlers ran", pid);
@@ -1371,6 +1394,11 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
             *is_error = true;
             return;
         }
+        if (p && proc_wait_exit(p, BM_PROC_SIG_WAIT_S)) {
+            proc_report(out, p);
+            bm_sanitize_utf8(out);
+            return;
+        }
         buf_appendf(out, "pid %lld force-terminated (exit code 1); no "
                          "cleanup handlers ran", pid);
         }
@@ -1394,8 +1422,13 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
                         (unsigned long)GetLastError());
             *is_error = true;
             return;
-        }
-        buf_appendf(out, "ctrl-break sent to process group %lld; some "
+            }
+            if (p && proc_wait_exit(p, BM_PROC_SIG_WAIT_S)) {
+            proc_report(out, p);
+            bm_sanitize_utf8(out);
+            return;
+            }
+            buf_appendf(out, "ctrl-break sent to process group %lld; some "
                          "programs ignore it - use kill if it survives",
                     pid);
     }
@@ -1416,16 +1449,16 @@ void tool_process_send_signal(const cJSON *args, buf_t *out,
         *is_error = true;
         return;
     }
-    if (p) proc_reap(p);
-    if (p && p->exited)
-        buf_appendf(out, "signal %s sent to pid %lld and its process "
-                         "group; it exited with code %d",
-                    signame, pid, p->exit_code);
-    else
+    if (p && proc_wait_exit(p, BM_PROC_SIG_WAIT_S)) {
+        /* died on the signal (or inside the window): the full report,
+           the caller needs no process_status round trip */
+        proc_report(out, p);
+    } else {
         buf_appendf(out, "signal %s sent to pid %lld%s", signame, pid,
                     p ? " and its process group" : "");
-#endif
+    }
+    #endif
     bm_sanitize_utf8(out);
-}
+    }
 
 /* ---- skills tools ---- */
