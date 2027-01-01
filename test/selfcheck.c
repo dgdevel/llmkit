@@ -8117,6 +8117,90 @@ static void test_agent(void) {
         repl_session_free(&r);
         call_cfg_free(&c);
 
+        /* --no-agents-md / --no-user-md: cmd_agent_repl maps the flags
+        onto the options (the extract test below covers the argv side);
+        here the option values drive the session: a false option keeps
+        its file out of the system record */
+        {
+            g_factory_wire = fwire_new(turns, 1);
+            repl_opts_t o2 = o;
+            o2.agents_md = false;
+            o2.user_md = false;
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &o2, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: md skip session exits 0");
+            check(strstr(g_seen_system, "Content of AGENTS.md") == NULL &&
+                      strstr(g_seen_system, "Keep answers short.") == NULL,
+                  "agent: --no-agents-md keeps AGENTS.md out");
+            check(strstr(g_seen_system, "Content of USER.md") == NULL &&
+                      strstr(g_seen_system, "Home level note.") == NULL,
+                  "agent: --no-user-md keeps USER.md out");
+            check_str(g_seen_system, prompt_system_prompts_agent,
+                      "agent: md skip leaves the prompt alone");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+            /* one off, one on: AGENTS.md rides, USER.md stays out (the
+            local USER.md fixture comes back so the check bites) */
+            system("mkdir -p /tmp/llmkit-test-agent/empty/.agents");
+            write_file("/tmp/llmkit-test-agent/empty/.agents/USER.md",
+                       "The user likes short answers.\n");
+            g_factory_wire = fwire_new(turns, 1);
+            repl_opts_t o3 = o;
+            o3.user_md = false;
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &o3, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: user-md skip session exits 0");
+            check(strstr(g_seen_system, "Keep answers short.") != NULL,
+                  "agent: AGENTS.md still rides with --no-user-md alone");
+            check(strstr(g_seen_system, "Content of USER.md") == NULL,
+                  "agent: USER.md out with --no-user-md alone");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+        }
+
+        /* --no-agents-md / --no-user-md: cmd_agent_repl maps the flags
+        onto the options (the extract test below covers the argv side);
+        here the option values drive the session: a false option keeps
+        its file out of the system record */
+        {
+            system("mkdir -p /tmp/llmkit-test-agent/empty/.agents");
+            write_file("/tmp/llmkit-test-agent/empty/.agents/USER.md",
+                       "The user likes short answers.\n");
+            g_factory_wire = fwire_new(turns, 1);
+            repl_opts_t o2 = o;
+            o2.agents_md = false;
+            o2.user_md = false;
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &o2, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: md skip session exits 0");
+            check(strstr(g_seen_system, "Content of AGENTS.md") == NULL &&
+                      strstr(g_seen_system, "Keep answers short.") == NULL,
+                  "agent: --no-agents-md keeps AGENTS.md out");
+            check(strstr(g_seen_system, "Content of USER.md") == NULL &&
+                      strstr(g_seen_system,
+                             "The user likes short answers.") == NULL,
+                  "agent: --no-user-md keeps USER.md out");
+            check_str(g_seen_system, prompt_system_prompts_agent,
+                      "agent: md skip leaves the prompt alone");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+            /* one off, one on: AGENTS.md rides, USER.md stays out */
+            g_factory_wire = fwire_new(turns, 1);
+            repl_opts_t o3 = o;
+            o3.user_md = false;
+            repl_cfg(&c, PROTO_OPENAI);
+            r = repl_session_opt(&c, &o3, "hi\n", 3);
+            check(r.rc == EXIT_OK, "agent: user-md skip session exits 0");
+            check(strstr(g_seen_system, "Keep answers short.") != NULL,
+                  "agent: AGENTS.md still rides with --no-user-md alone");
+            check(strstr(g_seen_system, "Content of USER.md") == NULL,
+                  "agent: USER.md out with --no-user-md alone");
+            repl_session_free(&r);
+            call_cfg_free(&c);
+            /* the fixtures reset for the checks that follow */
+            system("rm -rf /tmp/llmkit-test-agent/empty/.agents");
+        }
+
         /* --no-helper: cmd_agent_repl hands the no-helper variant of the
            agent prompt down as the default; it rides as the first system
            block, its workflow names no helper */
@@ -8330,7 +8414,45 @@ static void test_agent(void) {
         check(call_parse_ex(3, av4, &c, err, sizeof err, false) == 1 &&
                   strstr(err, "unknown flag '--no-helper'") != NULL,
               "agent: --no-helper is agent-only");
-    }
+        }
+
+        /* ---- --no-agents-md / --no-user-md: extraction, compaction,
+        errors, the repl surface's rejection ---- */
+        {
+        char err2[256] = "";
+        bool am = true, um = true;
+        char *av[] = {"--openai", "http://x", "--no-agents-md", "--model",
+                      "m", "--no-user-md"};
+        int n = repl_mdskip_extract(6, av, &am, &um, err2, sizeof err2);
+        check(n == 2, "agent: --no-agents-md/--no-user-md extracted, count 2");
+        check(!am && !um, "agent: both md flags land false");
+        check_str(av[0], "--openai",
+                  "agent: md flags compact argv, leading flags kept");
+        check_str(av[2], "--model", "agent: md flags keep the rest in order");
+        check_str(av[3], "m", "agent: md flags compact argv in order");
+        char *av2[] = {"--openai", "http://x"};
+        am = um = true;
+        check(repl_mdskip_extract(2, av2, &am, &um, err2, sizeof err2) == 0 &&
+                  am && um,
+              "agent: no md flags reports 0, both stay on");
+        char *av3[] = {"--no-agents-md", "--no-agents-md"};
+        check(repl_mdskip_extract(2, av3, &am, &um, err2, sizeof err2) == -1 &&
+                  strstr(err2, "--no-agents-md given twice") != NULL,
+              "agent: --no-agents-md twice is a usage error");
+        char *av4[] = {"--no-user-md", "--no-user-md"};
+        check(repl_mdskip_extract(2, av4, &am, &um, err2, sizeof err2) == -1 &&
+                  strstr(err2, "--no-user-md given twice") != NULL,
+              "agent: --no-user-md twice is a usage error");
+              /* the repl surface does not know the flags */
+              char *av5[] = {"--openai", "http://x", "--no-agents-md"};
+              check(call_parse_ex(3, av5, &c, err, sizeof err, false) == 1 &&
+                  strstr(err, "unknown flag '--no-agents-md'") != NULL,
+              "agent: --no-agents-md is agent-only");
+              char *av6[] = {"--openai", "http://x", "--no-user-md"};
+              check(call_parse_ex(3, av6, &c, err, sizeof err, false) == 1 &&
+                  strstr(err, "unknown flag '--no-user-md'") != NULL,
+              "agent: --no-user-md is agent-only");
+              }
 
     /* ---- --helper-model / --helper-reasoning-effort: extraction,
        compaction, errors, duplicates, missing values ---- */
@@ -11764,6 +11886,104 @@ static void test_acp_turn(void) {
     system("rm -rf /tmp/llmkit-test-acp-hs");
     }
 
+    /* --no-agents-md / --no-user-md: the session's AGENTS.md and USER.md
+    stay out of the context; the default keeps them (regression: the
+    flags default on, so the same fixture must show them) */
+    static void test_acp_md_flags(void) {
+    fturn_t turns[] = {
+        { .recs = (const char *[]){
+              "{\"type\":\"response\",\"text\":\"the answer\",\"partial\":false}" },
+          .nrecs = 1, .kind = TURN_FINAL, .abort_after = -1 },
+    };
+    g_acp_wire_factory = acp_ftool_factory;
+
+    const char *dir = "/tmp/llmkit-test-acp-md";
+    system("rm -rf /tmp/llmkit-test-acp-md /tmp/llmkit-test-home");
+    check(system("mkdir -p /tmp/llmkit-test-acp-md/.agents") == 0,
+          "acp md: dir made");
+    write_file("/tmp/llmkit-test-acp-md/AGENTS.md", "ACP MD RULE.\n");
+    write_file("/tmp/llmkit-test-acp-md/.agents/USER.md", "ACP MD USER.\n");
+    char oldhome[4096] = "";
+    const char *oh = getenv("HOME");
+    if (oh) snprintf(oldhome, sizeof oldhome, "%s", oh);
+    setenv("HOME", "/tmp/llmkit-test-home", 1);
+
+    char line[512];
+    for (int variant = 0; variant < 4; variant++) {
+        const char *flags = variant == 0 ? ""
+                          : variant == 1 ? "--no-agents-md"
+                          : variant == 2 ? "--no-user-md"
+                                         : "--no-agents-md --no-user-md";
+        char fl[128];
+        snprintf(fl, sizeof fl, "--openai http://x --bundle full%s%s",
+                 *flags ? " " : "", flags);
+        /* one fake wire per state: the engine owns and frees the one it
+        is given, a stale g_factory_wire would be handed to the next
+        session's engine (use after free) */
+        g_factory_wire = fwire_new(turns, 1);
+        g_acp_wire_factory = acp_ftool_factory;
+        void *st = acp_test_state_new(fl);
+        check(st != NULL, "acp md: test state builds");
+        if (!st) break;
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\","
+                 "\"params\":{\"cwd\":\"%s\",\"mcpServers\":[]}}",
+                 dir);
+        char *ob = acp_serve_one(st, line);
+        char sid[80] = "";
+        {
+            const char *q = ob ? strstr(ob, "\"sessionId\":\"") : NULL;
+            if (q) {
+                q += strlen("\"sessionId\":\"");
+                size_t i = 0;
+                while (q[i] && q[i] != '"' && i + 1 < sizeof sid) {
+                    sid[i] = q[i];
+                    i++;
+                }
+                sid[i] = '\0';
+            }
+        }
+        free(ob);
+        check(sid[0] != '\0', "acp md: session id");
+        g_seen_system[0] = '\0';
+        snprintf(line, sizeof line,
+                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\","
+                 "\"params\":{\"sessionId\":\"%s\",\"prompt\":"
+                 "[{\"type\":\"text\",\"text\":\"hi\"}]}}",
+                 sid);
+        ob = acp_serve_one(st, line);
+        check(ob && strstr(ob, "the answer") != NULL,
+              "acp md: turn runs");
+        free(ob);
+        {
+            bool agents = strstr(g_seen_system, "ACP MD RULE.") != NULL;
+            bool user = strstr(g_seen_system, "ACP MD USER.") != NULL;
+            bool want_a = variant != 1 && variant != 3;
+            bool want_u = variant != 2 && variant != 3;
+            check(agents == want_a && user == want_u,
+                  "acp md: AGENTS.md/USER.md follow the skip flags");
+        }
+        acp_test_state_free(st);
+    }
+
+    setenv("HOME", oldhome, 1);
+    system("rm -rf /tmp/llmkit-test-acp-md /tmp/llmkit-test-home");
+    g_acp_wire_factory = NULL;
+
+    /* each flag at most once: a duplicate is a usage error */
+    {
+        void *st = acp_test_state_new(
+            "--openai http://x --bundle full --no-agents-md "
+            "--no-agents-md");
+        check(st == NULL, "acp md: --no-agents-md twice is a usage error");
+        acp_test_state_free(st);
+        st = acp_test_state_new(
+            "--openai http://x --bundle full --no-user-md --no-user-md");
+        check(st == NULL, "acp md: --no-user-md twice is a usage error");
+        acp_test_state_free(st);
+    }
+    }
+
     /* --brave-key parses like the other value flags: accepted once (with
     and without --bundle), rejected twice and without a value */
     static void test_acp_brave_key(void) {
@@ -12135,6 +12355,7 @@ static void test_acp_mcp_servers(void) {
     test_acp_bundle_prompt();
     test_acp_skill_inject();
     test_acp_headstart();
+    test_acp_md_flags();
     test_acp_brave_key();
     test_acp_session_store();
     test_acp_mcp_servers();

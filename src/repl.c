@@ -3410,7 +3410,38 @@ int repl_readonly_extract(int argc, char **argv, char *err, size_t errsz) {
     return seen ? 1 : 0;
 }
 
-/* pull --brave-key <token> out of the agent flag range, in place; the
+/* pull --no-agents-md and --no-user-md out of the agent flag range, in
+    place; each seen at most once. returns the compacted flag count
+    (each counts 1), or -1 with err filled. *agents_md_out and
+    *user_md_out land false when their flag was seen */
+int repl_mdskip_extract(int argc, char **argv, bool *agents_md_out,
+                        bool *user_md_out, char *err, size_t errsz) {
+    int n = 0;
+    *agents_md_out = true;
+    *user_md_out = true;
+    for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-agents-md")) {
+            if (!*agents_md_out) {
+                snprintf(err, errsz, "--no-agents-md given twice");
+                return -1;
+            }
+            *agents_md_out = false;
+            continue;
+        }
+        if (!strcmp(argv[i], "--no-user-md")) {
+            if (!*user_md_out) {
+                snprintf(err, errsz, "--no-user-md given twice");
+                return -1;
+            }
+            *user_md_out = false;
+            continue;
+        }
+        argv[n++] = argv[i];
+        }
+        return (*agents_md_out ? 0 : 1) + (*user_md_out ? 0 : 1);
+        }
+
+        /* pull --brave-key <token> out of the agent flag range, in place; the
    value is dup'd (*key_out, caller frees; NULL when absent). returns
    the compacted count, or -1 with err filled. the argv copy is masked
    in place (ps/htop) once dup'd */
@@ -3797,6 +3828,7 @@ static void agent_usage(FILE *out) {
           "--helper-anthropic]\n"
           "                [--helper-api-base <url>] [--helper-key <token>]\n"
           "                [--no-deepwiki] [--read-only] [--vision] [--bell]\n"
+          "                [--no-agents-md] [--no-user-md]\n"
           "                [--brave-key <token>] "
           "[--plugin <command>]... "
           "[--plugin-timeout <sec>]\n"
@@ -3892,6 +3924,13 @@ int cmd_agent_repl(int argc, char **argv) {
                 n = -1;
             else {
             n -= r; /* the read-only flag compacted away when seen */
+            bool agents_md = true, user_md = true;
+            int md = repl_mdskip_extract(n, argv + 2, &agents_md, &user_md,
+                                         err, sizeof err);
+            if (md < 0)
+                n = -1;
+            else {
+            n -= md; /* both flags compacted away when seen */
             int v = repl_verbose_extract(n, argv + 2, err, sizeof err);
             if (v < 0)
                 n = -1;
@@ -3915,8 +3954,8 @@ int cmd_agent_repl(int argc, char **argv) {
                                               : prompt_system_prompts_agent,
                                       .builtin_mcp = true,
                                       .skill_inject = true,
-                                      .agents_md = true,
-                                      .user_md = true,
+                                      .agents_md = agents_md,
+                                      .user_md = user_md,
                                       .headstart = true,
                                       .instructions = instructions,
                                       .store = store,
@@ -3987,10 +4026,11 @@ int cmd_agent_repl(int argc, char **argv) {
                     }
                     }
                     }
+                    }
                     free(plugin_cmds);
                     free(brave_key);
                     free(helper_key);
                     fprintf(stderr, "llmkit agent: %s\n", err);
-    agent_usage(stderr);
-    return EXIT_OUT_OF_CHANNEL;
+                    agent_usage(stderr);
+                    return EXIT_OUT_OF_CHANNEL;
 }

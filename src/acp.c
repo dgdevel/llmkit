@@ -45,6 +45,10 @@ typedef struct acp_cfg {
     char **proxies;                        /* owned config paths */
     size_t nproxies, capproxies;
     int bundle;                            /* ACP_BUNDLE_* */
+    bool agents_md;                        /* inject <cwd>/AGENTS.md;
+                                              --no-agents-md drops it */
+    bool user_md;                          /* inject .agents/USER.md;
+                                              --no-user-md drops it */
     char *brave_key;                       /* owned, NULL = duckduckgo */
     char *session_store;                   /* owned dir, NULL = no persistence */
     } acp_cfg_t;
@@ -133,6 +137,8 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
     c->protocol = -1;
     c->max_tokens = -1;
     c->bundle = ACP_BUNDLE_NONE;
+    c->agents_md = true; /* on unless --no-agents-md */
+    c->user_md = true;   /* on unless --no-user-md */
     bool have_base = false, have_key = false, have_model = false,
          have_system = false, have_effort = false, have_mt = false,
          have_bundle = false, have_brave = false, have_store = false;
@@ -263,7 +269,19 @@ static int acp_parse(int argc, char **argv, acp_cfg_t *c, char *err,
                and --header, so it is asked by that name */
             argv_mask_secret(strcmp(a, "--brave-key") ? a : "--key",
                              argv[i]);
-        } else if (a[0] == '-' && a[1] == '-') {
+            } else if (!strcmp(a, "--no-agents-md")) {
+            if (!c->agents_md) {
+                usage_err(err, errsz, "--no-agents-md given twice");
+                goto fail;
+            }
+            c->agents_md = false;
+            } else if (!strcmp(a, "--no-user-md")) {
+            if (!c->user_md) {
+                usage_err(err, errsz, "--no-user-md given twice");
+                goto fail;
+            }
+            c->user_md = false;
+            } else if (a[0] == '-' && a[1] == '-') {
             usage_err(err, errsz, "unknown flag '%s'", a);
             goto fail;
         } else {
@@ -685,9 +703,10 @@ static int acp_apply_tools(engine_t *e, cJSON *tools) {
 }
 
 /* the bundle: the agent surface minus its interactive-only extras. full
-   carries the builtin server, the deepwiki server and AGENTS.md;
-   read-only the same with the builtin's file-writing tools hidden
-   (deepwiki is read-only by nature, it stays); none attaches nothing */
+    carries the builtin server, the deepwiki server and AGENTS.md;
+    read-only the same with the builtin's file-writing tools hidden
+    (deepwiki is read-only by nature, it stays); none attaches nothing.
+    AGENTS.md and USER.md ride unless --no-agents-md / --no-user-md */
 static int acp_session_bundle(acp_state_t *st, acp_session_t *s,
                               call_cfg_t *c) {
     engine_t *e = s->e;
@@ -949,12 +968,12 @@ static int acp_session_build(acp_state_t *st, acp_session_t *s,
             free(ls);
             if (rc == 0) c.system = NULL; /* carried: AGENTS.md appends */
         }
-        if (rc == 0) {
+        if (rc == 0 && st->cfg.agents_md) {
             /* AGENTS.md rides after the prompt - read from the session's
-           own workspace dir, never a process-global cwd */
+            own workspace dir, never a process-global cwd */
             rc = inject_agents_md(s->e, s->cwd, c.system);
         }
-        if (rc == 0) {
+        if (rc == 0 && st->cfg.user_md) {
             /* USER.md rides after AGENTS.md - same workspace rule */
             rc = inject_user_md(s->e, s->cwd, NULL);
         }
@@ -1551,7 +1570,7 @@ static void acp_usage(FILE *out) {
           "[--system-prompt <text>]\n"
           "              [--header <name=value>]...\n"
           "              [--mcp-proxy <config>]... "
-          "[--bundle full|read-only]\n"
+          "[--bundle full|read-only] [--no-agents-md] [--no-user-md]\n"
           "              [--brave-key <token>] "
           "[--session-store <dir>]\n"
           "\n"
@@ -1559,7 +1578,9 @@ static void acp_usage(FILE *out) {
           "       json-rpc in, ndjson json-rpc out, one session per\n"
           "       session/new; --bundle attaches the agent toolset\n"
           "       (builtin mcp + deepwiki), read-only without the\n"
-          "       file-writing tools; --brave-key makes the bundled\n"
+          "       file-writing tools; --no-agents-md and --no-user-md\n"
+          "       keep the session's AGENTS.md / USER.md out of the\n"
+          "       context; --brave-key makes the bundled\n"
           "       web_search use brave's api instead of duckduckgo;\n"
           "       --session-store persists each session as\n"
           "       <dir>/<sessionId>.jsonl and advertises loadSession\n"

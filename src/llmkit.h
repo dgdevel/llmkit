@@ -1307,6 +1307,11 @@ int repl_helperllm_extract(int argc, char **argv, int *proto_out,
                            char *err, size_t errsz);
 /* the same for --read-only */
 int repl_readonly_extract(int argc, char **argv, char *err, size_t errsz);
+/* pull --no-agents-md and --no-user-md out of the agent flag range, in
+    place; each lands false in its out param when seen. returns the
+    compacted flag count, or -1 with err filled */
+int repl_mdskip_extract(int argc, char **argv, bool *agents_md_out,
+                        bool *user_md_out, char *err, size_t errsz);
 /* pull --brave-key <token> out of the agent flag range, in place; the
    value is dup'd (*key_out, caller frees; NULL when absent) and the
    argv copy masked. returns the compacted flag count, or -1 with err
