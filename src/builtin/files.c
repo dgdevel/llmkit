@@ -1669,6 +1669,9 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     size_t base_len = bm_lead_ws(fl[found].s, fl[found].len);
     buf_append(&basews, fl[found].s, base_len);
     size_t first_len = nnl ? bm_lead_ws(nl[0].s, nl[0].len) : 0;
+    /* the indent unit (tab vs spaces) of a replaced file line: an
+       all-tab indent means tabs, anything else spaces. the unit of the
+       line the new line j replaces wins over the block's first line */
     const char *prefix = NULL, *suffix = NULL;
     size_t prefix_len = 0, suffix_len = 0;
     if (nnl && bmt.tail_first && bmt.mso > base_len) {
@@ -1679,15 +1682,32 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         suffix = fl[found + mnl - 1].s + bmt.meo;
         suffix_len = fl[found + mnl - 1].len - bmt.meo;
     }
+    /* does the replaced block's own indent use tabs? true when every
+       indented line of the block is all-tab; a block with no indented
+       line inherits the first line's spaces */
+    bool block_tabs = false;
+    {
+        bool any_indented = false, all_tabs = true;
+        for (size_t j = 0; j < mnl; j++) {
+            size_t wl = bm_lead_ws(fl[found + j].s, fl[found + j].len);
+            if (!wl) continue;
+            any_indented = true;
+            for (size_t k = 0; k < wl; k++)
+                if (fl[found + j].s[k] != '\t') all_tabs = false;
+        }
+        block_tabs = any_indented && all_tabs;
+    }
 
     buf_t nb;
     buf_init(&nb);
+    size_t landed_at = 0, landed_len = 0;
     /* the replaced block runs to end of file when it consumed the last
        original line; then (and only then) may the last new line go
        without a terminator */
     bool block_at_eof = (size_t)found + mnl == nfl;
     for (size_t i = 0; i < nfl; i++) {
         if (i == (size_t)found) {
+            landed_at = nb.len; /* echo region start */
             for (size_t j = 0; j < nnl; j++) {
                 bool blank = nl[j].len == 0 ||
                              bm_lead_ws(nl[j].s, nl[j].len) == nl[j].len;
@@ -1696,11 +1716,20 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                     size_t rel = lj >= first_len ? lj - first_len : 0;
                     if (j > 0 || !prefix_len) {
                         buf_append(&nb, basews.data, basews.len);
-                        /* the relative indent follows the file's own unit:
-                           an all-tab base takes tabs (4 spaces each, up) */
-                        bool tabs = base_len && basews.data[base_len - 1] == '\t';
-                        for (size_t k = 0; k < base_len; k++)
-                            if (basews.data[k] != '\t') tabs = false;
+                        /* the relative indent follows the replaced line's
+                           own unit (its indent when all-tab, else the
+                           block's), tabs standing for 4 spaces each */
+                        bool tabs = block_tabs;
+                        if (j < mnl) {
+                            size_t wl = bm_lead_ws(fl[found + j].s,
+                                                   fl[found + j].len);
+                            if (wl) {
+                                tabs = true;
+                                for (size_t k = 0; k < wl; k++)
+                                    if (fl[found + j].s[k] != '\t')
+                                        tabs = false;
+                            }
+                        }
                         if (tabs)
                             for (size_t k = 0; k < (rel + 3) / 4; k++)
                                 buf_append_byte(&nb, '\t');
@@ -1733,6 +1762,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                     buf_append(&nb, src->end, src->endlen);
             }
             i += mnl - 1; /* skip the replaced originals */
+            landed_len = nb.len - landed_at; /* echo region end */
             continue;
         }
         buf_append(&nb, fl[i].s, fl[i].len);
@@ -1789,17 +1819,37 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         buf_appendf(out, "replaced lines %llu-%llu in %s",
                     (unsigned long long)(found + 1),
                     (unsigned long long)(found + mnl), path);
+    /* the edited region echoed back: the model sees the landed lines
+       and their new numbers without a second file_read */
+    buf_appendf(out, " (now lines %llu-%llu):\n",
+                (unsigned long long)(found + 1),
+                (unsigned long long)(found + nnl));
+    {
+        const char *p = nb.data + landed_at;
+        const char *end = p + landed_len;
+        size_t lineno = (size_t)found + 1;
+        while (p < end) {
+            const char *nlpos = memchr(p, '\n', (size_t)(end - p));
+            size_t ll = nlpos ? (size_t)(nlpos - p) : (size_t)(end - p);
+            if (ll && p[ll - 1] == '\r') ll--;
+            buf_appendf(out, "%zu: ", lineno++);
+            buf_append(out, p, ll);
+            buf_append_byte(out, '\n');
+            if (!nlpos) break;
+            p = nlpos + 1;
+        }
+    }
     free(fl);
     free(ol);
     free(nl);
     buf_free(&b);
     buf_free(&nb);
     buf_free(&basews);
-done:
-    free(path);
-}
+        done:
+        free(path);
+        }
 
-/* ---- file_analyze (structure analyzers, ported from flower) ---- */
+        /* ---- file_analyze (structure analyzers, ported from flower) ---- */
 
 /* one analyzer per file type, registered in the ANALYZERS table below:
    given a whole text file, its shape comes back as one line per element
