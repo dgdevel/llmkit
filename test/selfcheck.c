@@ -3375,6 +3375,105 @@ static void test_builtin(void) {
           "builtin: file_edit line_number alias still works");
     free(t);
 
+    /* python-style edits: the new block echoes the replaced block's
+       indent shape (a uniform drift aside), so every line lands on its
+       file line's own column */
+    write_file("/tmp/llmkit-test-builtin/py1.txt",
+                "def a():\n    if x:\n        return 1\n    return 2\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/py1.txt\","
+                "\"oldString\":\"                return 1\\n    return 2\","
+                "\"newString\":\"        return 10\\n    return 20\"}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced lines 3-4"),
+          "builtin: file_edit shape echo lands");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/py1.txt", got, sizeof got);
+        check(!strcmp(got,
+                      "def a():\n    if x:\n        return 10\n    return 20\n"),
+              "builtin: file_edit shape echo keeps each line's indent");
+    }
+
+    /* both blocks flat: the argument carries no indent intent, the file
+       keeps its structure */
+    write_file("/tmp/llmkit-test-builtin/py2.txt",
+                "def a():\n    if x:\n        return 1\n    return 2\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/py2.txt\","
+                "\"oldString\":\"return 1\\nreturn 2\","
+                "\"newString\":\"return 10\\nreturn 20\"}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced lines 3-4"),
+          "builtin: file_edit flat blocks land");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/py2.txt", got, sizeof got);
+        check(!strcmp(got,
+                      "def a():\n    if x:\n        return 10\n    return 20\n"),
+              "builtin: file_edit flat blocks keep the file's structure");
+    }
+
+    /* a real re-indent: the new shape differs from the file's, the model's
+       relative indent is trusted (the historical rule) */
+    write_file("/tmp/llmkit-test-builtin/py3.txt",
+                "def a():\n    if x:\n        return 1\n    return 2\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/py3.txt\","
+                "\"oldString\":\"if x:\\n        return 1\","
+                "\"newString\":\"if x:\\n            return 10\"}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced lines 2-3"),
+          "builtin: file_edit real re-indent lands");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/py3.txt", got, sizeof got);
+        check(!strcmp(got,
+                      "def a():\n    if x:\n                return 10\n    return 2\n"),
+              "builtin: file_edit real re-indent follows the model");
+    }
+
+    /* a mid-line match with the whole line as newString: the kept prefix
+       is not written twice and the line keeps its indent */
+    write_file("/tmp/llmkit-test-builtin/py4.txt",
+                "def a():\n    x = compute(1)\n    return x\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/py4.txt\","
+                "\"oldString\":\"compute(1)\","
+                "\"newString\":\"x = compute(2)\"}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced line 2"),
+          "builtin: file_edit mid match whole-line newString");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/py4.txt", got, sizeof got);
+        check(!strcmp(got, "def a():\n    x = compute(2)\n    return x\n"),
+              "builtin: file_edit mid match keeps prefix and indent");
+    }
+
+    /* a tail match with a bare newString: the file line's indent opens
+       the line (it used to be dropped) */
+    write_file("/tmp/llmkit-test-builtin/py5.txt",
+                "def a():\n    x = compute(1)\n    return x\n");
+    t = bc_call("file_edit",
+                "{\"path\":\"/tmp/llmkit-test-builtin/py5.txt\","
+                "\"oldString\":\"x = compute(1)\","
+                "\"newString\":\"x = compute(2)\"}",
+                &ie);
+    check(!ie && t && strstr(t, "replaced line 2"),
+          "builtin: file_edit tail match keeps base indent");
+    free(t);
+    {
+        char got[128];
+        slurp_file("/tmp/llmkit-test-builtin/py5.txt", got, sizeof got);
+        check(!strcmp(got, "def a():\n    x = compute(2)\n    return x\n"),
+              "builtin: file_edit tail match base indent content");
+    }
+
     write_file("/tmp/llmkit-test-builtin/gone.txt", "bye\n");
     t = bc_call("file_delete",
                 "{\"path\":\"/tmp/llmkit-test-builtin/gone.txt\"}", &ie);

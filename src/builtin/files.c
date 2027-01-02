@@ -1517,6 +1517,82 @@ static size_t block_find_all(const fline_t *fl, size_t nfl, const fline_t *ol,
     return n;
 }
 
+/* display width of a line's leading whitespace, a tab counting 4: the
+   unit-free number the indent remap compares */
+static size_t indent_width(const fline_t *l) {
+    size_t w = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        if (l->s[i] == '\t') w += 4;
+        else if (bm_is_ws(l->s[i])) w++;
+        else break;
+    }
+    return w;
+}
+
+/* does the new block echo the replaced file lines' indent shape? true
+   when every file line's indent step against the first is kept by the
+   new block (blank lines aside, their indent means nothing), or when
+   both blocks are flat (every line on one column): a flat argument
+   carries no indent intent, so the file keeps its own structure */
+static bool indent_echo(const fline_t *fl, long long found, size_t mnl,
+                        const fline_t *nl, size_t nnl) {
+    if (!nnl) return false;
+    long long f0 = -1, n0 = -1;
+    bool shape = nnl == mnl, nflat = true;
+    for (size_t i = 0; i < mnl && shape; i++) {
+        bool fb = line_blank(&fl[found + i]);
+        if (i >= nnl) break;
+        bool nb = line_blank(&nl[i]);
+        if (fb != nb) {
+            shape = false;
+            break;
+        }
+        if (fb) continue;
+        long long fw = (long long)indent_width(&fl[found + i]);
+        long long nw = (long long)indent_width(&nl[i]);
+        if (f0 < 0) {
+            f0 = fw;
+            n0 = nw;
+            continue;
+        }
+        if (fw - f0 != nw - n0) shape = false;
+    }
+    for (size_t i = 0; i < nnl; i++) {
+        if (line_blank(&nl[i])) continue;
+        long long nw = (long long)indent_width(&nl[i]);
+        if (n0 < 0)
+            n0 = nw;
+        else if (nw != n0)
+            nflat = false;
+    }
+    return shape || nflat;
+}
+
+/* the width each new line lands at, relative to nothing: the absolute
+   column. two shapes qualify: the new block echoes the replaced file
+   lines' indent shape (every line's step against the first matches,
+   blank lines aside), or the new block is flat (every line on one
+   column: it carries no indent intent). then each new line takes its
+   file line's own column, lines past the replaced block the last file
+   line's. returns a malloc'd array of nnl widths, NULL when neither
+   shape qualifies (the historical relative rule runs) or on allocation
+   failure */
+static size_t *indent_targets(size_t mnl,
+                              const fline_t *nl, size_t nnl,
+                              const fline_t *fl, long long found) {
+    size_t *t = malloc(nnl * sizeof *t);
+    if (!t) return NULL;
+    if (!indent_echo(fl, found, mnl, nl, nnl)) {
+        free(t);
+        return NULL;
+    }
+    for (size_t j = 0; j < nnl; j++) {
+        size_t src = j < mnl ? (size_t)found + j : (size_t)found + mnl - 1;
+        t[j] = line_blank(&nl[j]) ? 0 : indent_width(&fl[src]);
+    }
+    return t;
+}
+
 void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     char *path;
     const char *olds = NULL, *news = NULL;
@@ -1612,6 +1688,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
 
     long long found = -1;
     size_t mnl = nol;
+    const fline_t *ml = ol; /* the matched old block, as last passed */
     block_match_t bmt = { 0, 0, false, false };
     for (size_t pass = 0; pass < npass && found < 0; pass++) {
         bool use_stripped = pass >= 2;
@@ -1643,7 +1720,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                 goto done;
             }
         }
-        if (found >= 0) mnl = cn;
+        if (found >= 0) mnl = cn, ml = cl;
     }
     if (found < 0) {
         free(fl);
@@ -1661,13 +1738,30 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         goto done;
     }
 
+    /* a leading blank line of the block that matched a blank file line
+       is an anchor, not content: the blank stays, the replacement
+       starts at the first non-blank line */
+    while (mnl > 1 && line_blank(&ml[0]) && line_blank(&fl[found])) {
+        found++;
+        ml++;
+        mnl--;
+    }
+
     /* indentation: base whitespace of the first replaced line, new block
-       shifted so its first line lands on that column; a tail match keeps
-       the file line's prefix, a head match its suffix */
+       shifted so that its first line lands on that column; a tail match
+       keeps the file line's prefix, a head match its suffix */
     buf_t basews;
     buf_init(&basews);
-    size_t base_len = bm_lead_ws(fl[found].s, fl[found].len);
-    buf_append(&basews, fl[found].s, base_len);
+    /* the base indent: the first replaced line's, or the first
+       non-blank one's when the block opens on a blank line (an
+       insertion anchored after a blank line lands on the code's
+       column, not the blank's) */
+    size_t base_row = (size_t)found;
+    while (base_row + 1 < (size_t)found + mnl &&
+           line_blank(&fl[base_row]))
+        base_row++;
+    size_t base_len = bm_lead_ws(fl[base_row].s, fl[base_row].len);
+    buf_append(&basews, fl[base_row].s, base_len);
     size_t first_len = nnl ? bm_lead_ws(nl[0].s, nl[0].len) : 0;
     /* the indent unit (tab vs spaces) of a replaced file line: an
        all-tab indent means tabs, anything else spaces. the unit of the
@@ -1705,6 +1799,10 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
        original line; then (and only then) may the last new line go
        without a terminator */
     bool block_at_eof = (size_t)found + mnl == nfl;
+    size_t *targ = (bmt.tail_first || bmt.head_last)
+                       ? NULL /* a partial match keeps the file line's own
+                                 text: no indent remap */
+                       : indent_targets(mnl, nl, nnl, fl, found);
     for (size_t i = 0; i < nfl; i++) {
         if (i == (size_t)found) {
             landed_at = nb.len; /* echo region start */
@@ -1713,34 +1811,51 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
                              bm_lead_ws(nl[j].s, nl[j].len) == nl[j].len;
                 if (!blank) {
                     size_t lj = bm_lead_ws(nl[j].s, nl[j].len);
-                    size_t rel = lj >= first_len ? lj - first_len : 0;
-                    if (j > 0 || !prefix_len) {
-                        buf_append(&nb, basews.data, basews.len);
-                        /* the relative indent follows the replaced line's
-                           own unit (its indent when all-tab, else the
-                           block's), tabs standing for 4 spaces each */
-                        bool tabs = block_tabs;
-                        if (j < mnl) {
-                            size_t wl = bm_lead_ws(fl[found + j].s,
-                                                   fl[found + j].len);
-                            if (wl) {
-                                tabs = true;
-                                for (size_t k = 0; k < wl; k++)
-                                    if (fl[found + j].s[k] != '\t')
-                                        tabs = false;
-                            }
+                    size_t rel = targ ? targ[j]
+                                      : (lj >= first_len ? lj - first_len : 0);
+                    /* a tail match keeps the file line's prefix; when the
+                       new first line already carries it (the model sent
+                       the whole line), it is not written twice */
+                    bool has_pre = prefix_len && j == 0 &&
+                                   nl[j].len - lj >= prefix_len &&
+                                   !memcmp(nl[j].s + lj, prefix, prefix_len);
+                    /* the base indent opens every non-blank line: the
+                       file's own before a kept prefix, the echo width
+                       alone otherwise. the relative indent follows the
+                       replaced line's own unit (its indent when all-tab,
+                       else the block's), tabs standing for 4 spaces each */
+                    bool tabs = block_tabs;
+                    if (j < mnl) {
+                        size_t wl = bm_lead_ws(fl[found + j].s,
+                                               fl[found + j].len);
+                        if (wl) {
+                            tabs = true;
+                            for (size_t k = 0; k < wl; k++)
+                                if (fl[found + j].s[k] != '\t')
+                                    tabs = false;
                         }
-                        if (tabs)
+                    }
+                    /* with an indent echo the target width is absolute:
+                       it already holds the file's indent, the base
+                       whitespace is not written again */
+                    if (!targ)
+                        buf_append(&nb, basews.data, basews.len);
+                    if (tabs)
                             for (size_t k = 0; k < (rel + 3) / 4; k++)
                                 buf_append_byte(&nb, '\t');
                         else
                             for (size_t k = 0; k < rel; k++)
                                 buf_append_byte(&nb, ' ');
-                    }
-                    if (j == 0 && prefix_len)
+                    if (j == 0 && prefix_len && !has_pre)
                         buf_append(&nb, prefix, prefix_len);
                     buf_append(&nb, nl[j].s + lj, nl[j].len - lj);
-                    if (j + 1 == nnl && suffix_len)
+                    /* the head match's suffix: skipped when the new last
+                       line already ends with it */
+                    bool has_suf = suffix_len && j + 1 == nnl &&
+                                   nl[j].len - lj >= suffix_len &&
+                                   !memcmp(nl[j].s + nl[j].len - suffix_len,
+                                           suffix, suffix_len);
+                    if (j + 1 == nnl && suffix_len && !has_suf)
                         buf_append(&nb, suffix, suffix_len);
                 } else if (j == 0 && prefix_len) {
                     buf_append(&nb, prefix, prefix_len);
@@ -1780,6 +1895,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         buf_free(&b);
         buf_free(&nb);
         buf_free(&basews);
+        free(targ);
         buf_clear(out);
         buf_appendf(out, "cannot write '%s': path too long", path);
         *is_error = true;
@@ -1806,6 +1922,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
         buf_free(&b);
         buf_free(&nb);
         buf_free(&basews);
+        free(targ);
         buf_clear(out);
         buf_appendf(out, "cannot write '%s': %s", path, strerror(e));
         *is_error = true;
@@ -1845,6 +1962,7 @@ void tool_file_edit(const cJSON *args, buf_t *out, bool *is_error) {
     buf_free(&b);
     buf_free(&nb);
     buf_free(&basews);
+    free(targ);
         done:
         free(path);
         }
